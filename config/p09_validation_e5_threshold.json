@@ -1,0 +1,38 @@
+{
+  "calibration_version": "repochat-p09-validation-e5-v1",
+  "threshold": 0.8331927061080933,
+  "score_kind": "dense_similarity",
+  "route_scope": "semantic",
+  "dataset_version": "persian-rag-0.5-assessment-v4",
+  "scope": "persian-rag-p09-validation-only-provisional",
+  "threshold_calibrated": true,
+  "embedding_model_id": "intfloat/multilingual-e5-small",
+  "source_archive_sha256": "a04803c9fbae625c59492498233be747983497ef80ae950bb0660868057cf6b7",
+  "snapshot_hash": "0a7055ea6fa643dce7b536f21fd9e87207e7c25df109feebc25bb8bcc12599fc",
+  "retrieval_config": {
+    "rrf_constant": 60,
+    "candidate_limit": 20,
+    "result_limit": 5
+  },
+  "validation_counts": {
+    "supported_semantic_cases": 3,
+    "out_of_scope_semantic_cases": 2,
+    "weakest_supported_dense_score": 0.8475321531295776,
+    "strongest_out_of_scope_dense_score": 0.8188532590866089,
+    "supported_case_ids": [
+      "simple_fa_loaders",
+      "medium_fa_citation_metadata",
+      "cross_en_source_fa_spellings"
+    ],
+    "out_of_scope_case_ids": [
+      "oos_fa_weather",
+      "oos_en_cooking"
+    ]
+  },
+  "limitations": [
+    "Only three supported and two out-of-scope semantic validation questions were available.",
+    "This threshold is provisional and tied to the recorded E5 model and retrieval configuration.",
+    "It gates low-similarity semantic retrieval only; high similarity does not prove answer entailment.",
+    "Hybrid and exact queries require source-path or identifier verification and do not use this cutoff."
+  ]
+}

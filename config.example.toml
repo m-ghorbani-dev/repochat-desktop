@@ -1,0 +1,19 @@
+[app]
+data_dir = "data"
+max_file_bytes = 20971520
+max_repo_bytes = 2147483648
+max_repo_files = 10000
+max_archive_ratio = 100
+memory_budget_bytes = 4294967296
+log_level = "INFO"
+
+[models]
+answer_model_id = "unsloth/Qwen3-1.7B-unsloth-bnb-4bit"
+answer_model_path = "models/Qwen3-1.7B-4bit"
+# Optional slot overrides. Leave unset to share answer_model_id/path across both prompts.
+# simple_model_id = "unsloth/Qwen3-1.7B-unsloth-bnb-4bit"
+# simple_model_path = "models/Qwen3-1.7B-4bit"
+# analytical_model_id = "unsloth/Qwen3-1.7B-unsloth-bnb-4bit"
+# analytical_model_path = "models/Qwen3-1.7B-4bit"
+embedding_model_id = "intfloat/multilingual-e5-small"
+embedding_model_path = "models/multilingual-e5-small"

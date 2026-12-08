@@ -1,0 +1,66 @@
+{
+  "dataset_version": "repochat-p09-fixture-v1",
+  "description": "Synthetic, hand-labeled fixture set for initial P09 evidence-gate calibration only; not a general quality benchmark.",
+  "cases": [
+    {
+      "id": "cache-key-en",
+      "category": "symbol_behavior",
+      "language": "en",
+      "question": "How does make_cache_key normalize the query?",
+      "answerable": true,
+      "expected_evidence": [{"path": "src/cache_store.py", "line_start": 4, "line_end": 5}],
+      "expected_answer_summary": "It strips surrounding whitespace and case-folds the query before combining it with the repository hash.",
+      "label_source": "Hand-labeled from tests/fixtures/p09_calibration/repo/src/cache_store.py lines 4-5."
+    },
+    {
+      "id": "cache-load-fa",
+      "category": "symbol_behavior",
+      "language": "fa",
+      "question": "تابع load_cache پاسخ ذخیره‌شده را از کجا می‌خواند؟",
+      "answerable": true,
+      "expected_evidence": [{"path": "src/cache_store.py", "line_start": 9, "line_end": 15}],
+      "expected_answer_summary": "از جدول retrieval_cache در SQLite و با cache_key مشخص‌شده می‌خواند.",
+      "label_source": "برچسب‌گذاری دستی از tests/fixtures/p09_calibration/repo/src/cache_store.py خطوط ۹ تا ۱۵."
+    },
+    {
+      "id": "cache-doc-cross-lingual",
+      "category": "cross_lingual",
+      "language": "fa-en",
+      "question": "در کدام تابع پاسخ cache از SQLite خوانده می‌شود؟",
+      "answerable": true,
+      "expected_evidence": [{"path": "docs/cache.md", "line_start": 3, "line_end": 4}, {"path": "src/cache_store.py", "line_start": 9, "line_end": 15}],
+      "expected_answer_summary": "تابع load_cache پاسخ را از SQLite می‌خواند.",
+      "label_source": "برچسب‌گذاری دستی از fixture مستندات و کد که هر دو رفتار load_cache را صریح توصیف می‌کنند."
+    },
+    {
+      "id": "path-symbol-en",
+      "category": "exact_symbol",
+      "language": "en",
+      "question": "Where is sanitize_repository_path defined and what unsafe paths does it reject?",
+      "answerable": true,
+      "expected_evidence": [{"path": "src/path_safety.py", "line_start": 4, "line_end": 9}],
+      "expected_answer_summary": "It is defined in src/path_safety.py and rejects absolute paths and parent traversal.",
+      "label_source": "Hand-labeled from tests/fixtures/p09_calibration/repo/src/path_safety.py lines 4-9."
+    },
+    {
+      "id": "missing-encryption",
+      "category": "related_unanswerable",
+      "language": "en",
+      "question": "Which encryption algorithm protects cache passwords?",
+      "answerable": false,
+      "expected_evidence": [],
+      "expected_answer_summary": "The fixture does not describe passwords or an encryption algorithm.",
+      "label_source": "Hand-labeled by checking all files under the fixed fixture repository; neither concept is present."
+    },
+    {
+      "id": "out-of-scope-fa",
+      "category": "out_of_scope",
+      "language": "fa",
+      "question": "آب‌وهوای امروز تهران چطور است؟",
+      "answerable": false,
+      "expected_evidence": [],
+      "expected_answer_summary": "پرسش خارج از محدودهٔ محتوای مخزن fixture است.",
+      "label_source": "برچسب‌گذاری دستی: fixture فقط رفتار cache و امن‌سازی مسیر را پوشش می‌دهد."
+    }
+  ]
+}

@@ -1,0 +1,91 @@
+# Runtime application data
+/data/
+**/data/
+*.sqlite
+*.sqlite3
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+
+# Downloaded models, uploaded repositories, indexes, and caches
+/models/
+/huggingface_cache/
+/data_qlora/
+/config.toml
+/config.local.toml
+/git.zip
+/.git.zip.tmp
+/notebooks/
+/uploads/
+/repositories/
+/indexes/
+/cache/
+/.cache/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+
+# Model checkpoints and training adapters
+*.safetensors
+*.gguf
+*.pt
+*.pth
+*.ckpt
+*.onnx
+pytorch_model*.bin
+model-*.bin
+adapter_model.bin
+
+# Local settings and logs
+.env
+.env.*
+!.env.example
+*.log
+/logs/
+
+# Tool-generated graph intermediates and local virtual environments
+/graphify-out/
+/.graphifyignore
+graphify-out/cache/
+graphify-out/.graphify_*.json
+graphify-out/.graphify_*.txt
+.venv/
+venv/
+
+# Local credentials, editor state, and development-agent instructions
+.agents/
+.aws/
+.codex/
+/.continue/
+/AGENTS.md
+/PROJECT_STATUS.md
+/docs/roadmap/
+
+# Internal project notes and private evaluation outputs
+/ARCHITECTURE.md
+/docs/PROJECT_OWNER_GUIDE_FA.md
+/docs/PROJECT_DELIVERY_REPORT_FA.md
+/docs/ASSESSMENT_REPORT_FA.md
+/docs/submission/
+/docs/evaluation/results/
+/docs/evaluation/p12_assessment_report_fa.md
+/docs/evaluation/qwen17b_prompt_optimization_fa.md
+/config/p09_evidence_threshold.json
+
+# Editor, operating-system, and credential artifacts
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.swp
+*.pem
+*.key
+/secrets.toml

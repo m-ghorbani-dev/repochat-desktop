@@ -1,0 +1,21 @@
+# Runtime versions verified in the project's Conda `tf` environment.
+# Install the matching PyTorch wheel for your OS and CPU/CUDA from the official
+# selector first; the local Qwen checkpoint requires an NVIDIA CUDA runtime.
+torch==2.11.0
+transformers==4.57.3
+accelerate==1.14.0
+bitsandbytes==0.50.2
+sentence-transformers==3.4.1
+faiss-cpu==1.15.1
+langgraph==1.2.11
+PySide6==6.12.0
+psutil==7.2.2
+nvidia-ml-py==13.615.71
+pypdf==6.19.0
+tree-sitter==0.25.2
+pydantic==2.13.5
+outlines==1.3.0
+
+# This source is part of this delivery. Install it locally; do not depend on a
+# machine-specific editable install outside this project directory.
+-e ./persian-rag-main[faiss,sentence-transformers,pdf]

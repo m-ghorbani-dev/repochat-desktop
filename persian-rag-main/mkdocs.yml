@@ -1,0 +1,108 @@
+site_name: persian-rag
+site_description: Persian-first retrieval-augmented generation for Python
+site_author: Naser Sadrmanesh
+site_url: https://sadrmanesh.github.io/persian-rag/
+repo_url: https://github.com/sadrmanesh/persian-rag
+repo_name: sadrmanesh/persian-rag
+copyright: Copyright &copy; 2026 Naser Sadrmanesh
+edit_uri: ""
+
+theme:
+  name: material
+  custom_dir: overrides
+  language: en
+  direction: ltr
+  features:
+    - navigation.sections
+    - navigation.top
+    - content.code.copy
+    - search.highlight
+  palette:
+    - scheme: default
+      primary: teal
+      accent: amber
+      toggle:
+        icon: material/weather-night
+        name: Dark mode
+    - scheme: slate
+      primary: teal
+      accent: amber
+      toggle:
+        icon: material/weather-sunny
+        name: Light mode
+
+extra:
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/sadrmanesh
+    - icon: material/web
+      link: https://sadrmanesh.github.io/
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.highlight
+  - pymdownx.superfences
+  - pymdownx.details
+
+plugins:
+  - search
+  - i18n:
+      docs_structure: suffix
+      fallback_to_default: true
+      languages:
+        - locale: en
+          name: English
+          default: true
+          build: true
+        - locale: fa
+          name: فارسی
+          build: true
+          site_name: persian-rag
+          site_description: ابزار بازیابی و تولید پاسخ برای زبان فارسی
+          theme:
+            direction: rtl
+          nav_translations:
+            Home: خانه
+            Getting started: شروع کار
+            Normalization: یکدست سازی متن
+            Loading documents: بارگذاری اسناد
+            Retrieval and reranking: بازیابی و رتبه بندی دوباره
+            Vector stores: پایگاه های برداری
+            Caching and async: حافظه نهان و اجرای ناهمگام
+            Evaluation: ارزیابی
+            Web pages and Markdown: صفحه های وب و مارک داون
+            Elasticsearch and OpenSearch: Elasticsearch و OpenSearch
+            Incremental indexing: ایندکس سازی تدریجی
+            Query rewriting: بازنویسی پرسش
+            Citations and chat: ارجاع به منبع و گفت و گو
+            LLM adapters: اتصال به مدل های زبانی
+            Benchmarks: محک ها
+            HTTP API: رابط HTTP
+            Docker: داکر
+            Command line: خط فرمان
+            Releasing: انتشار نسخه
+
+nav:
+  - Home: index.md
+  - Getting started: getting-started.md
+  - Normalization: normalization.md
+  - Loading documents: loaders.md
+  - Web pages and Markdown: web.md
+  - Retrieval and reranking: retrieval.md
+  - Query rewriting: query-rewriting.md
+  - Vector stores: vector-stores.md
+  - Elasticsearch and OpenSearch: search-engines.md
+  - Incremental indexing: incremental.md
+  - LLM adapters: llm.md
+  - Citations and chat: citations-chat.md
+  - Caching and async: caching-async.md
+  - Evaluation: evaluation.md
+  - Benchmarks: benchmarks.md
+  - HTTP API: server.md
+  - Docker: docker.md
+  - Command line: cli.md
+  - Releasing: releasing.md
