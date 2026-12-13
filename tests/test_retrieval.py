@@ -69,6 +69,14 @@ class RetrievalTests(unittest.TestCase):
         self.assertTrue(result.evidence)
         self.assertTrue(all(item.repo_hash == result.repo_hash for item in result.evidence))
 
+    def test_routes_persian_question_naming_a_latin_technical_term_to_hybrid(self):
+        self.assertEqual(
+            classify_query("اگر حافظهٔ سیستم کم باشد (حالت mmap)، خواندن index چه تفاوتی دارد؟"),
+            "hybrid",
+        )
+        self.assertEqual(classify_query("در حالت faiss چه اتفاقی می‌افتد؟"), "hybrid")
+        self.assertEqual(classify_query("این مخزن چطور جست‌وجو می‌کند؟"), "semantic")
+
     def test_exact_symbol_lookup_returns_source_span_and_symbol(self):
         result = self.service.retrieve(
             "Where is search_repository defined?", repo_hash=self.index.manifest["snapshot_hash"]

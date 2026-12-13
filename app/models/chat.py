@@ -8,6 +8,7 @@ import queue
 import re
 import threading
 import time
+import unicodedata
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Literal, Protocol, Sequence
@@ -20,6 +21,99 @@ from app.retrieval import EvidencePack
 
 PromptMode = Literal["simple", "analytical"]
 EventType = Literal["started", "retrying", "token", "complete", "failed", "cancelled"]
+
+# Greedy decoding on small models can settle into verbatim n-gram loops;
+# collapse_repetitions removes them deterministically after decoding.
+_REPEAT_MARKER = re.compile(r"^(?:[\s\-\*•\u2022\d\.\)\]\}>\|#]+|[\u0600-\u06ff]{1,4}\)|[A-Za-z]{1,2}[\)\.])+")
+_SENTENCE_BOUNDARY = re.compile(r"(?<=[.!?؟۔])\s+")
+
+
+def _repeat_key(sentence: str) -> str:
+    """Normalize one sentence so cosmetic markers do not hide a repetition."""
+    normalized = unicodedata.normalize("NFKC", sentence)
+    normalized = normalized.replace("\u200c", "").replace("\u200d", "").replace("\ufeff", "")
+    normalized = _REPEAT_MARKER.sub("", normalized.strip())
+    normalized = re.sub(r"\s+", " ", normalized).strip(" .,;:!?؟،…\"'«»()[]")
+    return normalized.casefold()
+
+
+def strip_question_echo(answer: str, question: str) -> str:
+    """Remove a leading verbatim echo of the question from an answer.
+
+    Small models sometimes restate the question (or a truncated copy of it)
+    before answering, and sometimes echo it as the whole answer. Only a prefix
+    that matches the question, normalized for zero-width joiners and spacing,
+    is removed; the remainder keeps its original spelling.
+    """
+    if not answer or not question:
+        return answer
+    def key(text: str) -> str:
+        normalized = unicodedata.normalize("NFKC", text)
+        normalized = normalized.replace("\u200c", "").replace("\u200d", "").replace("\ufeff", "")
+        return re.sub(r"\s+", " ", normalized).strip().casefold()
+
+    question_key = key(question)
+    if len(question_key) < 12:
+        return answer
+    answer_key = key(answer)
+    if len(answer_key) >= 12 and answer_key in question_key:
+        # The whole answer is the question or a truncation of it.
+        return ""
+    # Walk the answer token by token until its normalized prefix covers the question.
+    words = answer.split()
+    prefix: list[str] = []
+    for word in words:
+        prefix.append(word)
+        candidate_key = key(" ".join(prefix))
+        if candidate_key == question_key or (
+            len(candidate_key) >= len(question_key) and candidate_key.startswith(question_key)
+        ):
+            return " ".join(words[len(prefix):]).lstrip(" \t\n-:؛،")
+        if not question_key.startswith(candidate_key):
+            return answer
+    return answer
+
+
+def collapse_repetitions(text: str) -> str:
+    """Collapse verbatim generation loops while keeping the first useful copy.
+
+    A sentence repeated three or more times is kept once; consecutive duplicates
+    are kept once. Paragraph and line structure is preserved otherwise.
+    """
+    if not text or len(text) < 24:
+        return text
+    paragraphs = [[part for part in _SENTENCE_BOUNDARY.split(paragraph) if part] if paragraph.strip() else []
+                  for paragraph in text.split("\n")]
+    counts: dict[str, int] = {}
+    for paragraph in paragraphs:
+        for sentence in paragraph:
+            key = _repeat_key(sentence)
+            if len(key) >= 12:
+                counts[key] = counts.get(key, 0) + 1
+    kept_keys: set[str] = set()
+    output: list[str] = []
+    dropped = False
+    previous_key: str | None = None
+    for paragraph in paragraphs:
+        kept: list[str] = []
+        for sentence in paragraph:
+            key = _repeat_key(sentence)
+            if len(key) >= 12:
+                if key == previous_key:
+                    previous_key = key
+                    dropped = True
+                    continue
+                if counts[key] >= 3 and key in kept_keys:
+                    previous_key = key
+                    dropped = True
+                    continue
+                kept_keys.add(key)
+            kept.append(sentence)
+            previous_key = key
+        output.append(" ".join(kept).strip() if paragraph else "")
+    if not dropped:
+        return text
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(output))
 
 
 @dataclass(frozen=True, slots=True)
@@ -281,7 +375,10 @@ class LocalChatModel:
                         yield GenerationEvent(type="cancelled")
                         return
                     candidate = self._normalize_request_citations(
-                        self._parse_candidate("".join(output)), request.evidence_pack
+                        self._collapse_candidate(
+                            self._parse_candidate("".join(output)), request.question
+                        ),
+                        request.evidence_pack,
                     )
                     yield GenerationEvent(type="complete", candidate=candidate)
                     return
@@ -377,7 +474,7 @@ class LocalChatModel:
             "Copy identifiers, paths, commands, package names including suffixes, numbers, and Persian spelling examples exactly as written; do not rename methods, add labels such as weighted, or normalize spellings. "
             "Use direct supporting citations. In citations, output only the 1-based integer rank of each supporting evidence row; never output chunk_id, source_id, or a path. The runtime binds ranks to the exact request-local chunk IDs. "
             "For code, follow source order and do not infer beyond code or comments. If only some parts are supported, answer those and state which part is missing. "
-            "If unrelated or no requested part is supported, abstain. Never guess, estimate, or repeat the question as an answer. "
+            "If unrelated or no requested part is supported, abstain. Never guess, estimate, or repeat the question or an earlier turn as an answer. "
             "Return only one raw JSON object conforming exactly to this schema (no Markdown or code fence): "
             + json.dumps(StructuredRAGResponse.model_json_schema(), ensure_ascii=False, separators=(",", ":"))
             + " The object must have exactly the keys answer, citations, and is_answerable. "
@@ -417,6 +514,7 @@ class LocalChatModel:
                 "unsupported_command_claim": "The exact command must appear in a cited excerpt; cite the chunk containing it or abstain.",
                 "unsupported_literal_claim": "Delete unsupported inline code phrases and their extra clause; answer only the requested facts using exact literals shown in the supplied excerpts.",
                 "nonresponsive_answer": "The answer repeated words from the question without giving the requested value; answer the requested fact from evidence.",
+                "echoes_prior_turn": "The answer copied the question or an earlier conversation turn; answer the current question from the supplied evidence.",
                 "duplicate_citation": "List each cited evidence rank once.",
                 "invalid_citations_schema": "citations must be an array of positive integer evidence ranks.",
             }
@@ -430,6 +528,12 @@ class LocalChatModel:
                 + ". " + repair_details
                 + " Return a corrected JSON response and cite only supplied evidence IDs."
             )
+            if "unsupported_literal_claim" in request.repair_errors:
+                allowed_paths = ", ".join(sorted({item.path for item in request.evidence_pack.evidence}))
+                messages[0]["content"] += (
+                    " Inline code literals must be copied verbatim from the cited excerpts; "
+                    "the evidence paths you may name are: " + allowed_paths + "."
+                )
         messages.extend(history)
         if summaries:
             messages.append({
@@ -507,6 +611,18 @@ class LocalChatModel:
                 raw_text=raw_text,
                 parse_error="invalid_candidate_json",
             )
+
+    @staticmethod
+    def _collapse_candidate(candidate: AnswerCandidate, question: str | None = None) -> AnswerCandidate:
+        """Remove verbatim repetition loops and a leading question echo."""
+        if candidate.parse_error or not candidate.answer:
+            return candidate
+        collapsed = collapse_repetitions(candidate.answer)
+        if question:
+            collapsed = strip_question_echo(collapsed, question)
+        if collapsed == candidate.answer:
+            return candidate
+        return replace(candidate, answer=collapsed)
 
     @staticmethod
     def _normalize_request_citations(candidate: AnswerCandidate, evidence_pack: EvidencePack) -> AnswerCandidate:

@@ -306,6 +306,24 @@ def _finish_record(
     return accepted_bytes + actual_size
 
 
+def _managed_model_roots(config: AppConfig) -> set[Path]:
+    """Model directories the application owns, when they live inside the project."""
+    project_root = config.project_root.resolve()
+    roots: set[Path] = set()
+    for configured in (
+        config.answer_model_path,
+        config.simple_model_path,
+        config.analytical_model_path,
+        config.embedding_model_path,
+    ):
+        if configured is None:
+            continue
+        parent = Path(configured).expanduser().resolve().parent
+        if parent != project_root and parent.is_relative_to(project_root):
+            roots.add(parent)
+    return roots
+
+
 def ingest_directory(source_path: str | Path, config: AppConfig) -> IngestResult:
     """Create/reuse a snapshot from a local directory without following symlinks."""
     input_root = Path(source_path).expanduser()
@@ -313,6 +331,7 @@ def ingest_directory(source_path: str | Path, config: AppConfig) -> IngestResult
         raise RepositoryIngestionError("Input is not a local directory")
     source_root = input_root.resolve()
     data_root = config.data_dir.resolve()
+    model_roots = _managed_model_roots(config)
     stage = _new_stage(config)
     files: list[dict[str, object]] = []
     accepted_bytes = 0
@@ -338,6 +357,11 @@ def ingest_directory(source_path: str | Path, config: AppConfig) -> IngestResult
                     # snapshot: a source that contains data_dir would otherwise copy
                     # itself recursively on every import.
                     files.append(_entry(relative, status="excluded", reason="application_data_directory"))
+                elif child.resolve() in model_roots:
+                    # Bundled model weights are multi-gigabyte binaries managed by the
+                    # application, not repository content; importing the project folder
+                    # itself would otherwise hit the repository size limit.
+                    files.append(_entry(relative, status="excluded", reason="application_model_directory"))
                 elif name.casefold() in EXCLUDED_DIRS:
                     files.append(_entry(relative, status="excluded", reason="generated_or_vcs_directory"))
                 else:

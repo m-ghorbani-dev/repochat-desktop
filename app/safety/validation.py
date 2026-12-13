@@ -134,6 +134,27 @@ def _is_nonresponsive(answer: str, question: str) -> bool:
     return answer_words <= question_words
 
 
+def _normalized_turn(text: str) -> str:
+    normalized = unicodedata.normalize("NFKC", text)
+    normalized = normalized.replace("\u200c", "").replace("\u200d", "").replace("\ufeff", "")
+    return re.sub(r"\s+", " ", normalized).strip().casefold()
+
+def _echoes_prior_turn(answer: str, prior_user_messages: tuple[str, ...]) -> bool:
+    """Detect an answer that copies a previous user turn instead of answering."""
+    answer_key = _normalized_turn(answer)
+    if len(answer_key) < 12:
+        return False
+    for message in prior_user_messages:
+        if not isinstance(message, str):
+            continue
+        message_key = _normalized_turn(message)
+        if len(message_key) < 12:
+            continue
+        if answer_key == message_key or answer_key in message_key or message_key in answer_key:
+            return True
+    return False
+
+
 def bind_exact_command_citation(candidate: AnswerCandidate, evidence_pack: EvidencePack) -> AnswerCandidate:
     """Bind a bare exact command to its request evidence when the text matches verbatim."""
     if (
@@ -158,6 +179,14 @@ def bind_exact_command_citation(candidate: AnswerCandidate, evidence_pack: Evide
     return candidate
 
 
+def _item_support_text(item: Evidence) -> str:
+    """Text a citation can support: excerpt plus the exact path and symbol it names."""
+    text = item.excerpt + "\n" + item.path
+    if item.symbol:
+        text += "\n" + item.symbol
+    return text
+
+
 def bind_inline_literal_citations(candidate: AnswerCandidate, evidence_pack: EvidencePack) -> AnswerCandidate:
     """Add request evidence containing exact inline code literals in an answer."""
     if (
@@ -177,7 +206,7 @@ def bind_inline_literal_citations(candidate: AnswerCandidate, evidence_pack: Evi
         return re.sub(r"[`'\"]", "", value).casefold()
 
     def item_text(item: Evidence) -> str:
-        return item.excerpt + ("\n" + item.symbol if item.symbol else "")
+        return _item_support_text(item)
 
     cited_text = "\n".join(item_text(known[citation]) for citation in candidate.citations)
     citation_ids = list(candidate.citations)
@@ -262,7 +291,12 @@ def _valid_evidence_path(path: str) -> bool:
     return all(part not in {"", ".", ".."} for part in path.split("/"))
 
 
-def validate_candidate(candidate: AnswerCandidate, evidence_pack: EvidencePack) -> ValidationResult:
+def validate_candidate(
+    candidate: AnswerCandidate,
+    evidence_pack: EvidencePack,
+    *,
+    prior_user_messages: tuple[str, ...] = (),
+) -> ValidationResult:
     """Validate schema and provenance against exactly one EvidencePack.
 
     Citation checks establish request-local provenance and span consistency, not
@@ -343,10 +377,7 @@ def validate_candidate(candidate: AnswerCandidate, evidence_pack: EvidencePack) 
         ))
 
     if not errors and not abstained:
-        cited_text = "\n".join(
-            item.excerpt + ("\n" + item.symbol if item.symbol else "")
-            for item in cited_evidence
-        )
+        cited_text = "\n".join(_item_support_text(item) for item in cited_evidence)
         if _NUMERIC_QUESTION.search(evidence_pack.query) and _unsupported_answer_numbers(candidate.answer, cited_text):
             errors.append("unsupported_numeric_claim")
         if _COMMAND_QUESTION.search(evidence_pack.query) and not _command_claim_supported(candidate.answer, cited_text):
@@ -355,6 +386,8 @@ def validate_candidate(candidate: AnswerCandidate, evidence_pack: EvidencePack) 
             errors.append("unsupported_literal_claim")
         if not _COMMAND_QUESTION.search(evidence_pack.query) and _is_nonresponsive(candidate.answer, evidence_pack.query):
             errors.append("nonresponsive_answer")
+        if _echoes_prior_turn(candidate.answer, prior_user_messages):
+            errors.append("echoes_prior_turn")
 
     if errors:
         return ValidationResult(False, None, tuple(dict.fromkeys(errors)))

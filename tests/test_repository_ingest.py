@@ -134,6 +134,22 @@ class RepositoryIngestionTests(unittest.TestCase):
         )
         self.assertEqual(first.snapshot_hash, second.snapshot_hash)
 
+    def test_directory_never_ingests_the_application_model_directory(self):
+        source = self.root / "repo"
+        (source / "models" / "checkpoint").mkdir(parents=True)
+        (source / "models" / "checkpoint" / "weights.bin").write_bytes(b"\x00" * 16)
+        (source / "main.py").write_text("print('ok')\n", encoding="utf-8")
+        config = replace(
+            self.config,
+            project_root=source,
+            answer_model_path=source / "models" / "checkpoint",
+        )
 
+        result = ingest_directory(source, config)
+
+        entries = {entry["path"]: entry for entry in result.manifest["files"]}
+        self.assertIn("main.py", entries)
+        self.assertEqual(entries["models"]["reason"], "application_model_directory")
+        self.assertFalse(any(path.startswith("models/") for path in entries))
 if __name__ == "__main__":
     unittest.main()

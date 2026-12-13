@@ -115,7 +115,7 @@ class ResourceManager:
 class WorkflowEngine:
     """Run local RepoChat requests through LangGraph with durable job status."""
 
-    PROMPT_VERSION = "repochat-prompt-v23"
+    PROMPT_VERSION = "repochat-prompt-v24"
     SCHEMA_VERSION = "validated-answer-v3"
 
     def __init__(

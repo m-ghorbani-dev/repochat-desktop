@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable, Iterable
 
-from app.models.chat import AnswerCandidate, GenerationEvent, GenerationRequest
+from app.models.chat import (
+    AnswerCandidate,
+    GenerationEvent,
+    GenerationRequest,
+    collapse_repetitions,
+    strip_question_echo,
+)
 from app.retrieval.service import EvidencePack
 from app.safety.validation import (
     ValidationResult,
@@ -29,29 +35,44 @@ class SafetyOutcome:
 RepairCallback = Callable[[AnswerCandidate, tuple[str, ...], EvidencePack], AnswerCandidate]
 
 
+def _without_repetition_loops(candidate: AnswerCandidate, question: str | None = None) -> AnswerCandidate:
+    if candidate.parse_error or not candidate.answer:
+        return candidate
+    cleaned = collapse_repetitions(candidate.answer)
+    if question:
+        cleaned = strip_question_echo(cleaned, question)
+    if cleaned == candidate.answer:
+        return candidate
+    return replace(candidate, answer=cleaned)
+
+
 def validate_or_repair(
     candidate: AnswerCandidate,
     evidence_pack: EvidencePack,
     *,
     repair: RepairCallback | None = None,
+    prior_user_messages: tuple[str, ...] = (),
 ) -> SafetyOutcome:
     """Gate a candidate; attempt at most one repair, then return a safe abstention."""
     if evidence_pack.insufficient_evidence or not evidence_pack.evidence:
         return SafetyOutcome(_abstention(localized_abstention(evidence_pack.query)), attempts=0)
 
+    candidate = _without_repetition_loops(candidate, evidence_pack.query)
     candidate = bind_exact_command_citation(candidate, evidence_pack)
     candidate = bind_inline_literal_citations(candidate, evidence_pack)
-    result = validate_candidate(candidate, evidence_pack)
+    result = validate_candidate(candidate, evidence_pack, prior_user_messages=prior_user_messages)
     if result.accepted:
         return SafetyOutcome(result.response, attempts=1)
 
     errors = result.errors
     if repair is not None:
         try:
-            repaired = repair(candidate, errors, evidence_pack)
+            repaired = _without_repetition_loops(repair(candidate, errors, evidence_pack), evidence_pack.query)
             repaired = bind_exact_command_citation(repaired, evidence_pack)
             repaired = bind_inline_literal_citations(repaired, evidence_pack)
-            repaired_result = validate_candidate(repaired, evidence_pack)
+            repaired_result = validate_candidate(
+                repaired, evidence_pack, prior_user_messages=prior_user_messages,
+            )
         except Exception:
             repaired_result = ValidationResult(False, None, ("repair_failed",))
         if repaired_result.accepted:
@@ -90,7 +111,13 @@ def generate_validated(
             _abstention(localized_abstention(request.question)), attempts=0,
             reason_code=failure_code,
         )
-    return validate_or_repair(candidate, request.evidence_pack, repair=repair)
+    prior_user_messages = tuple(
+        item.get("content") for item in request.selected_history
+        if item.get("role") == "user" and isinstance(item.get("content"), str)
+    )
+    return validate_or_repair(
+        candidate, request.evidence_pack, repair=repair, prior_user_messages=prior_user_messages,
+    )
 
 
 def _abstention(message: str) -> ValidatedAnswer:

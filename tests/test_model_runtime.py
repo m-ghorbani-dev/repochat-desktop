@@ -74,8 +74,8 @@ class ModelRuntimeTests(unittest.TestCase):
             evidence=(self.evidence,), insufficient_evidence=False,
         )
         self.config = LocalChatConfig(
-            model_id="local-qwen", model_path=None, max_context_tokens=1024,
-            max_input_tokens=800, max_new_tokens=80, timeout_seconds=5,
+            model_id="local-qwen", model_path=None, max_context_tokens=1524,
+            max_input_tokens=1300, max_new_tokens=80, timeout_seconds=5,
         )
 
     def request(self, mode="simple", history=()):

@@ -331,6 +331,93 @@ class SafetyValidationTests(unittest.TestCase):
         )
         self.assertEqual(failed.response.status, "abstained")
 
+    def test_inline_literal_matching_a_cited_evidence_path_is_supported(self):
+        evidence = replace(
+            self.evidence, path="docs/submission/README.md",
+            excerpt="مسیرهای پیش‌فرض با محل مدل‌ها منطبق‌اند.",
+        )
+        pack = replace(self.pack, evidence=(evidence,))
+        named = validate_candidate(
+            self.candidate(answer="مسیرها در `docs/submission/README.md` توضیح داده شده‌اند."), pack,
+        )
+        self.assertTrue(named.accepted)
+        invented = validate_candidate(
+            self.candidate(answer="مسیرها در `made_up.md` توضیح داده شده‌اند."), pack,
+        )
+        self.assertIn("unsupported_literal_claim", invented.errors)
+
+    def test_bind_inline_literal_citation_matches_an_evidence_path(self):
+        config_evidence = replace(
+            self.evidence, chunk_id="config-chunk", path="app/core/config.py",
+            excerpt='answer_model_path: Path | None = PROJECT_ROOT / "models" / "Qwen3-1.7B-4bit"',
+        )
+        pack = replace(self.pack, evidence=(self.evidence, config_evidence))
+        candidate = self.candidate(answer="مسیر مدل در `app/core/config.py` تعیین می‌شود.")
+        bound = bind_inline_literal_citations(candidate, pack)
+        self.assertIn("config-chunk", bound.citations)
+        self.assertTrue(validate_candidate(bound, pack).accepted)
+
+    def test_echoing_a_prior_user_turn_is_rejected(self):
+        prior = ("فایل config.example.toml چه تنظیماتی دارد و هر کدام چه معنایی دارند؟",)
+        echoed = validate_candidate(
+            self.candidate(answer="فایل config.example.toml چه تنظیماتی دارد و هر کدام چه معنایی دارند؟"),
+            replace(self.pack, query="اگر حافظهٔ سیستم کم باشد (حالت mmap)، خواندن index چه تفاوتی دارد؟"),
+            prior_user_messages=prior,
+        )
+        self.assertIn("echoes_prior_turn", echoed.errors)
+        normal = validate_candidate(self.candidate(), self.pack, prior_user_messages=prior)
+        self.assertTrue(normal.accepted)
+
+    def test_repetition_loops_are_collapsed_before_validation(self):
+        looped = "دستور فوق اجرا است. " * 6
+        outcome = validate_or_repair(
+            self.candidate(
+                answer="Search returns matching chunks. " + looped,
+                citations=("chunk-1",),
+            ),
+            self.pack,
+        )
+        self.assertEqual(outcome.response.status, "answered")
+        self.assertEqual(outcome.response.answer.count("دستور فوق اجرا است."), 1)
+        self.assertTrue(outcome.response.answer.startswith("Search returns matching chunks."))
+
+    def test_collapse_repetitions_keeps_marker_varied_and_unique_sentences(self):
+        from app.models.chat import collapse_repetitions
+        text = (
+            "الف) در حالت mmap انتقال از memmap انجام می شود.\n"
+            "ب) در حالت mmap انتقال از memmap انجام می شود.\n"
+            "ج) در حالت in-memory داده در حافظه برنامه است.\n"
+            "د) در حالت mmap انتقال از memmap انجام می شود.\n"
+        )
+        collapsed = collapse_repetitions(text)
+        self.assertEqual(collapsed.count("انتقال از memmap انجام می شود."), 1)
+        self.assertIn("in-memory", collapsed)
+        self.assertEqual(collapse_repetitions("First sentence. Second sentence."), "First sentence. Second sentence.")
+
+    def test_question_echo_is_stripped_before_validation(self):
+        from app.models.chat import strip_question_echo
+        question = "اگر حافظهٔ سیستم کم باشد (حالت mmap)، خواندن index چه تفاوتی با حالت in-memory دارد؟"
+        self.assertEqual(strip_question_echo(question, question), "")
+        prefixed = question + "\n\nدر حالت mmap بردارها از دیسک خوانده می‌شوند."
+        self.assertEqual(
+            strip_question_echo(prefixed, question),
+            "در حالت mmap بردارها از دیسک خوانده می‌شوند.",
+        )
+        # A truncation of the question (model dropped the first word) is still an echo.
+        truncated = question.split("، ", 1)[1]
+        self.assertEqual(strip_question_echo(truncated, question), "")
+        # A genuine answer that only shares topic words is left untouched.
+        genuine = "در حالت mmap بردارها با memmap از دیسک خوانده می‌شوند و RAM کمتری مصرف می‌شود."
+        self.assertEqual(strip_question_echo(genuine, question), genuine)
+
+    def test_question_echo_candidate_is_not_accepted_as_an_answer(self):
+        question = "اگر حافظهٔ سیستم کم باشد (حالت mmap)، خواندن index چه تفاوتی با حالت in-memory دارد؟"
+        pack = replace(self.pack, query=question)
+        outcome = validate_or_repair(
+            self.candidate(answer=question, citations=("chunk-1",)), pack,
+        )
+        self.assertEqual(outcome.response.status, "abstained")
+
     @staticmethod
     def pack_config():
         from app.retrieval import RetrievalConfig

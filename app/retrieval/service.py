@@ -17,6 +17,7 @@ _PATH_PATTERN = re.compile(
 )
 _IDENTIFIER_PATTERN = re.compile(r"\b(?:[A-Za-z_]\w*(?:\.\w+)+|[A-Za-z_][A-Za-z0-9]*_[A-Za-z0-9_]+|[A-Za-z_][A-Za-z0-9_]*[A-Z][A-Za-z0-9_]*)\b")
 _CODE_HINTS = ("function", "class", "symbol", "method", "تابع", "کلاس", "نماد", "متد")
+_LATIN_TECH_TERM = re.compile(r"\b[A-Za-z][A-Za-z0-9]*(?:[_.:-][A-Za-z0-9]+)*\b")
 _DIRECTORY_TERM = re.compile(r"\b(?:folders?|directories?|repository tree)\b|پوشه|فولدر|دایرکتوری", re.IGNORECASE)
 _LIST_INTENT = re.compile(
     r"\b(?:list|names?|show)\b|\bwhich\s+(?:folders?|directories?)\b|"
@@ -102,6 +103,10 @@ def classify_query(query: str) -> QueryRoute:
         return "hybrid" if len(stripped.split()) > 1 and not has_code_hint else "exact"
     if has_code_hint:
         return "exact"
+    if _LATIN_TECH_TERM.search(stripped):
+        # A Persian question naming a Latin technical term (mmap, faiss, sqlite)
+        # needs lexical matching too: the term is what the evidence spells.
+        return "hybrid"
     return "semantic"
 
 
