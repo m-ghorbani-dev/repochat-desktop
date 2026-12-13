@@ -80,15 +80,22 @@ class SQLiteBrowser:
         found: list[DatabaseFile] = []
         for current, directories, filenames in os.walk(self.data_dir, followlinks=False):
             current_path = Path(current)
-            directories[:] = sorted(
-                name for name in directories
-                if not (current_path / name).is_symlink()
-            )
+            safe_directories: list[str] = []
+            for name in sorted(directories):
+                try:
+                    if (current_path / name).is_symlink():
+                        continue
+                except OSError:
+                    # Deeply nested or otherwise unresolvable paths are skipped,
+                    # never allowed to abort discovery of the whole data dir.
+                    continue
+                safe_directories.append(name)
+            directories[:] = safe_directories
             for name in filenames:
                 path = current_path / name
-                if path.suffix.lower() not in _DATABASE_SUFFIXES or path.is_symlink():
-                    continue
                 try:
+                    if path.suffix.lower() not in _DATABASE_SUFFIXES or path.is_symlink():
+                        continue
                     safe_path = self._validated_path(path)
                     if safe_path.is_file():
                         found.append(DatabaseFile(safe_path, safe_path.stat().st_size))
@@ -300,8 +307,11 @@ class SQLiteBrowser:
 
         current = candidate.absolute()
         while current != self.data_dir and self.data_dir in current.parents:
-            if current.is_symlink():
-                raise DatabaseBrowserError("مسیرهای نمادین در مرورگر پایگاه‌داده مجاز نیستند.")
+            try:
+                if current.is_symlink():
+                    raise DatabaseBrowserError("مسیرهای نمادین در مرورگر پایگاه‌داده مجاز نیستند.")
+            except OSError as exc:
+                raise DatabaseBrowserError("مسیر پایگاه‌داده قابل بررسی نیست.") from exc
             current = current.parent
         if resolved.suffix.lower() not in _DATABASE_SUFFIXES:
             raise DatabaseBrowserError("پسوند این فایل برای SQLite پشتیبانی نمی‌شود.")

@@ -117,6 +117,23 @@ class RepositoryIngestionTests(unittest.TestCase):
             row = connection.execute("SELECT snapshot_hash, source_kind FROM repositories").fetchone()
         self.assertEqual(row, (result.snapshot_hash, "directory"))
 
+    def test_directory_never_ingests_the_application_data_directory_into_itself(self):
+        source = self.root / "repo"
+        source.mkdir()
+        (source / "main.py").write_text("print('ok')\n", encoding="utf-8")
+        config = replace(self.config, data_dir=source / "data")
+        first = ingest_directory(source, config)
+        second = ingest_directory(source, config)
+
+        entries = {entry["path"]: entry for entry in second.manifest["files"]}
+        self.assertIn("main.py", entries)
+        self.assertEqual(entries["data"]["reason"], "application_data_directory")
+        self.assertFalse(
+            any(path.startswith("data/") for path in entries),
+            "snapshots inside data_dir must not be copied into a new snapshot",
+        )
+        self.assertEqual(first.snapshot_hash, second.snapshot_hash)
+
 
 if __name__ == "__main__":
     unittest.main()

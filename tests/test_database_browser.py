@@ -62,6 +62,21 @@ class SQLiteBrowserTests(unittest.TestCase):
         next_page = self.browser.read_page(self.path, 'odd" table', page_index=1, page_size=2)
         self.assertEqual([row.values[1] for row in next_page.rows], ["third"])
 
+    def test_discovery_skips_uninspectable_nested_paths(self):
+        from unittest import mock
+
+        (self.root / "broken").mkdir()
+        original = Path.is_symlink
+
+        def flaky(path):
+            if path.name == "broken":
+                raise OSError(36, "File name too long")
+            return original(path)
+
+        with mock.patch.object(Path, "is_symlink", flaky):
+            files = self.browser.discover_databases()
+        self.assertEqual([item.path for item in files], [self.path.resolve()])
+
     def test_inspection_uses_read_only_connection(self):
         with self.browser._connection(self.path, read_only=True) as connection:
             with self.assertRaises(sqlite3.OperationalError):

@@ -128,6 +128,11 @@ class RepositoryChatPanel(QWidget):
         self.refresh_sessions()
 
     def refresh_repositories(self, select_id: str | None = None) -> None:
+        self._reload_repository_items(select_id)
+        self._repository_changed(self.repository.currentIndex())
+
+    def _reload_repository_items(self, select_id: str | None = None) -> None:
+        """Repopulate the combo without triggering index activation."""
         current = self.repository.currentData()
         selected_id = select_id or (current.get("id") if isinstance(current, dict) else None)
         self.repository.blockSignals(True)
@@ -146,7 +151,6 @@ class RepositoryChatPanel(QWidget):
                     self.repository.setCurrentIndex(index)
                     break
         self.repository.blockSignals(False)
-        self._repository_changed(self.repository.currentIndex())
 
     def refresh_sessions(self, select_id: str | None = None) -> None:
         previous = self.session.currentData()
@@ -375,6 +379,9 @@ class RepositoryChatPanel(QWidget):
 
     def _task_failed(self, message: str) -> None:
         self._active_task = None
+        # Ingestion may already have registered a repository before a later
+        # stage failed; refresh the list so the recorded entry stays visible.
+        self._reload_repository_items()
         self._set_busy(False, message)
 
     def shutdown(self) -> None:

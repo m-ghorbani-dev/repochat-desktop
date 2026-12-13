@@ -312,6 +312,7 @@ def ingest_directory(source_path: str | Path, config: AppConfig) -> IngestResult
     if input_root.is_symlink() or not input_root.is_dir():
         raise RepositoryIngestionError("Input is not a local directory")
     source_root = input_root.resolve()
+    data_root = config.data_dir.resolve()
     stage = _new_stage(config)
     files: list[dict[str, object]] = []
     accepted_bytes = 0
@@ -332,6 +333,11 @@ def ingest_directory(source_path: str | Path, config: AppConfig) -> IngestResult
                     files.append(_entry(child.relative_to(source_root).as_posix(), status="excluded", reason="unsafe_path"))
                 elif child.is_symlink():
                     files.append(_entry(relative, status="excluded", reason="symlink"))
+                elif child.resolve() == data_root:
+                    # Never ingest the application's own snapshots/indexes into a new
+                    # snapshot: a source that contains data_dir would otherwise copy
+                    # itself recursively on every import.
+                    files.append(_entry(relative, status="excluded", reason="application_data_directory"))
                 elif name.casefold() in EXCLUDED_DIRS:
                     files.append(_entry(relative, status="excluded", reason="generated_or_vcs_directory"))
                 else:
