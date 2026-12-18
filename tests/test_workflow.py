@@ -4,6 +4,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from app.memory import ConversationMemory
 from app.models import AnswerCandidate, GenerationEvent
@@ -105,6 +106,36 @@ class WorkflowEngineTests(unittest.TestCase):
         self.assertEqual(result.response.status, "answered")
         self.assertEqual(self.slots.calls, 1)
 
+    def test_cache_write_failure_does_not_fail_a_committed_answer(self):
+        with patch.object(self.engine.jobs, "cache_put", side_effect=OSError("simulated cache write failure")):
+            job_id = self.engine.submit(WorkflowRequest("cache-failure", "repo-hash", "how search works"))
+            result = self.engine.result(job_id, timeout=3)
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(self.memory.list_messages("cache-failure")[-1].content, result.response.answer)
+        self.assertEqual(self.engine.result(job_id), result)
+        self.assertEqual(self.engine._requests, {})
+        self.assertEqual(self.engine._cancel_events, {})
+        self.assertEqual(self.engine._run_context, {})
+
+    def test_assistant_write_and_terminal_job_result_roll_back_together(self):
+        original = self.memory.add_message
+
+        def fail_after_insert(session_id, role, content, **kwargs):
+            message = original(session_id, role, content, **kwargs)
+            if role == "assistant":
+                raise OSError("simulated failure after insert")
+            return message
+
+        with patch.object(self.memory, "add_message", side_effect=fail_after_insert):
+            job_id = self.engine.submit(WorkflowRequest("rollback", "repo-hash", "how search works"))
+            result = self.engine.result(job_id, timeout=3)
+        self.assertEqual((result.status, result.error_code, result.response), ("failed", "result_persistence_failed", None))
+        self.assertEqual([msg.role for msg in self.memory.list_messages("rollback")], ["user"])
+        self.assertNotIn("answer_ready", [event.event_type for event in self.engine.events(job_id)])
+        self.assertTrue(self.engine.resume(job_id))
+        self.assertEqual(self.engine.result(job_id, timeout=3).status, "completed")
+        self.assertEqual([msg.role for msg in self.memory.list_messages("rollback")], ["user", "assistant"])
+
     def test_empty_evidence_abstains_without_loading_model(self):
         empty = EvidencePack("q", "semantic", "repo-hash", (), True)
         self.engine.retrieval_factory = lambda _repo: FakeRetrieval(empty)
@@ -113,6 +144,25 @@ class WorkflowEngineTests(unittest.TestCase):
         self.assertEqual(result.status, "completed")
         self.assertEqual(result.response.status, "abstained")
         self.assertEqual(self.slots.calls, 0)
+
+    def test_missing_model_is_a_failed_job_not_an_evidence_abstention(self):
+        failure = GenerationEvent(type="failed", error_code="model_missing")
+        with patch.object(self.slots, "stream", return_value=iter((failure,))):
+            job_id = self.engine.submit(WorkflowRequest("missing-model", "repo-hash", "how search works"))
+            result = self.engine.result(job_id, timeout=3)
+        self.assertEqual((result.status, result.error_code, result.response), ("failed", "model_missing", None))
+        self.assertEqual([row.role for row in self.memory.list_messages("missing-model")], ["user"])
+
+    def test_repair_generation_timeout_reports_a_failed_job(self):
+        invalid = GenerationEvent(type="complete", candidate=AnswerCandidate(
+            answer="", citations=(), insufficient_evidence=False, uncertainty=None, raw_text="{}",
+        ))
+        timeout = GenerationEvent(type="failed", error_code="generation_timeout")
+        with patch.object(self.slots, "stream", side_effect=[iter((invalid,)), iter((timeout,))]):
+            job_id = self.engine.submit(WorkflowRequest("repair-timeout", "repo-hash", "how search works"))
+            result = self.engine.result(job_id, timeout=3)
+        self.assertEqual((result.status, result.error_code, result.response), ("failed", "generation_timeout", None))
+        self.assertEqual([row.role for row in self.memory.list_messages("repair-timeout")], ["user"])
 
     def test_cancel_during_generation_never_persists_partial_answer(self):
         self.engine.close()

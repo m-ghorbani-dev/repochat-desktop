@@ -54,10 +54,14 @@ class LocalSettingsStore:
             raise ValueError("memory_budget_bytes is below the supported minimum")
         normalized["memory_budget_bytes"] = budget
         with sqlite3.connect(self.database_path, timeout=5.0) as connection:
+            connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
                 "SELECT settings_json FROM app_settings WHERE singleton = 1",
             ).fetchone()
-            current = json.loads(row[0]) if row and row[0] else {}
+            try:
+                current = json.loads(row[0]) if row and row[0] else {}
+            except (TypeError, json.JSONDecodeError):
+                current = {}
             if not isinstance(current, dict):
                 current = {}
             current = {key: item for key, item in current.items() if key not in _ALLOWED_KEYS}

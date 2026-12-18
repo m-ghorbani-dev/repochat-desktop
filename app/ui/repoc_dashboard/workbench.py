@@ -68,6 +68,9 @@ class RepositoryChatPanel(QWidget):
         self.repository.currentIndexChanged.connect(self._repository_changed)
         self.choose_directory = QPushButton("افزودن پوشه")
         self.choose_zip = QPushButton("افزودن ZIP")
+        import_scope_hint = "برای تعیین محدودهٔ ایندکس، مسیرهای include را در فایل ‎.repochatignore‎ در ریشهٔ مخزن بنویسید."
+        self.choose_directory.setToolTip(import_scope_hint)
+        self.choose_zip.setToolTip(import_scope_hint)
         self.choose_directory.clicked.connect(self._choose_directory)
         self.choose_zip.clicked.connect(self._choose_zip)
         repo_row.addWidget(QLabel("مخزن:"))
@@ -299,8 +302,9 @@ class RepositoryChatPanel(QWidget):
         excluded = intake.get("excluded", 0) if isinstance(intake, dict) else 0
         self._set_busy(
             False,
-            f"ورود و index کامل شد: {accepted} فایل پذیرفته، {excluded} مورد حذف/رد، "
-            f"{result.index.chunk_count} قطعهٔ قابل جست‌وجو.",
+            (f"ورود و index کامل شد: {accepted} فایل پذیرفته، {excluded} مورد حذف/رد، "
+             f"{result.index.chunk_count} قطعهٔ قابل جست‌وجو." if result.index.chunk_count else
+             f"مخزن وارد شد ({accepted} فایل پذیرفته، {excluded} مورد حذف/رد) ولی متن قابل جست‌وجو ندارد."),
         )
         self.refresh_repositories(result.ingest.repository_id)
         self.refresh_sessions()
@@ -326,6 +330,9 @@ class RepositoryChatPanel(QWidget):
             )
         except AppError as exc:
             self.operation_status.setText(exc.user_message)
+            return
+        except ValueError as exc:
+            self.operation_status.setText(str(exc))
             return
         except RuntimeError as exc:
             self.operation_status.setText("صف اجرای workflow پر است؛ پس از پایان job فعلی دوباره تلاش کنید.")
@@ -358,6 +365,15 @@ class RepositoryChatPanel(QWidget):
             self._set_chat_enabled(True)
             self.refresh_sessions(job.session_id)
             self._load_history(reset=True)
+            if job.status == "failed":
+                messages = {
+                    "model_missing": "مدل پاسخ در مسیر تنظیم‌شده پیدا نشد.",
+                    "generation_timeout": "زمان تولید پاسخ به پایان رسید.",
+                    "out_of_memory": "حافظهٔ کافی برای اجرای مدل در دسترس نبود.",
+                    "retrieval_failed": "بازیابی شواهد انجام نشد؛ نمایه و مدل embedding را بررسی کنید.",
+                }
+                detail = messages.get(job.error_code, "اجرای درخواست ناموفق بود.")
+                self.operation_status.setText(detail)
 
     def _set_chat_enabled(self, enabled: bool) -> None:
         unlocked = not self._busy and self._active_job_id is None

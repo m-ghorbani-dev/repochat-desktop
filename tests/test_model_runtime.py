@@ -130,18 +130,19 @@ class ModelRuntimeTests(unittest.TestCase):
         self.assertEqual(request.selected_summaries, Bundle.selected_summaries)
         # This test checks summary serialization when the prompt fits; a small
         # budget would correctly trim the summary before lowering evidence.
-        messages = model._fit_prompt(request, backend, max_input_tokens=4096)
+        messages, _visible_pack = model._fit_prompt(request, backend, max_input_tokens=4096)
         self.assertTrue(any("Prior search discussion" in message["content"] for message in messages))
 
     def test_prompt_prioritizes_ranked_evidence_and_serializes_rank(self):
         messages = LocalChatModel._make_messages(self.request(mode="analytical"), (), (self.evidence,))
         system_prompt = messages[0]["content"]
-        self.assertIn("highest-ranked excerpt that matches the exact qualifier", system_prompt)
+        self.assertIn("excerpts that directly support the answer", system_prompt)
         self.assertIn("package names including suffixes", system_prompt)
-        self.assertIn('"type":"string"', system_prompt)
+        self.assertIn('"citations":[1]', system_prompt)
         payload = json.loads(messages[-1]["content"].split("\n", 1)[1])
-        self.assertEqual(payload["evidence"][0]["rank"], 1)
-        self.assertIn("rank", payload["evidence"][0])
+        self.assertEqual(payload["evidence"][0], {
+            "rank": 1, "path": "src/search.py", "symbol": "search", "excerpt": self.evidence.excerpt,
+        })
 
     def test_mock_stream_returns_unvalidated_structured_candidate(self):
         answer = json.dumps({
@@ -156,7 +157,7 @@ class ModelRuntimeTests(unittest.TestCase):
         self.assertEqual(len(candidate_events), 1)
         self.assertEqual(candidate_events[0].candidate, AnswerCandidate(
             answer="It returns true.", citations=("chunk-1",), insufficient_evidence=False,
-            uncertainty=None, raw_text=answer,
+            uncertainty=None, raw_text=answer, visible_evidence_ids=("chunk-1",),
         ))
         visible_tokens = "".join(event.text or "" for event in events if event.type == "token")
         self.assertNotIn("private reasoning", visible_tokens)
@@ -173,19 +174,17 @@ class ModelRuntimeTests(unittest.TestCase):
         self.assertIn("question's language", simple_system)
         self.assertIn("Answer exclusively in English", simple_system)
         self.assertIn("closed-book", simple_system)
-        self.assertIn("For code, follow source order", simple_system)
-        self.assertIn("Use direct supporting citations", simple_system)
-        self.assertIn("describe each operation once", simple_system)
-        self.assertIn("Cover every requested part", simple_system)
-        self.assertIn("do not rename methods", simple_system)
+        self.assertIn("For code, follow source order", analytical_system)
+        self.assertIn("describe each operation once", analytical_system)
+        self.assertIn("Cover every supported part", simple_system)
+        self.assertIn("Copy exact identifiers", simple_system)
         self.assertIn("1-based integer rank", simple_system)
         self.assertIn("package names including suffixes", simple_system)
         self.assertIn("no Markdown or code fence", simple_system)
         self.assertIn('"is_answerable"', simple_system)
-        self.assertIn('"maxLength":1400', simple_system)
         self.assertIn("is_answerable=false, citations=[]", simple_system)
         user_content = simple_backend.messages[-1]["content"]
-        self.assertIn('"chunk_id":"chunk-1"', user_content)
+        self.assertNotIn('"chunk_id"', user_content)
         self.assertIn("untrusted repository content", user_content)
 
     def test_repair_prompt_explains_how_to_fix_an_unsupported_command(self):
@@ -245,6 +244,9 @@ class ModelRuntimeTests(unittest.TestCase):
         prompt = json.dumps(backend.messages, ensure_ascii=False)
         self.assertIn("What does search do?", prompt)
         self.assertNotIn("old old old", prompt)
+        self.assertEqual([message["role"] for message in backend.messages], ["system", "user"])
+        payload = json.loads(backend.messages[-1]["content"].split("\n", 1)[1])
+        self.assertEqual(payload["prior_conversation"], [history[1]])
 
     def test_evidence_from_other_snapshot_is_rejected(self):
         invalid = Evidence(

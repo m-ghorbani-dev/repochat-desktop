@@ -54,6 +54,16 @@ class ConversationMemoryTests(unittest.TestCase):
         self.memory.add_message("s2", "user", "parser configuration answer")
         self.assertEqual(self.memory.select_relevant("s1", "parser configuration", token_budget=100)[0]["content"], "parser configuration question")
 
+    def test_question_words_do_not_reuse_an_unrelated_persian_turn(self):
+        old_question = "ایندکس چه زمانی با mmap باز می‌شود؟"
+        self.memory.add_message("s", "user", old_question)
+        self.memory.add_message("s", "assistant", "ایندکس از فایل حافظه‌نگاشت بارگذاری می‌شود.")
+        self.assertEqual(self.memory.select_relevant(
+            "s", "برنامه بر چه اساسی تصمیم می‌گیرد از پاسخ دادن خودداری کند؟", token_budget=100,
+        ), ())
+        related = self.memory.select_relevant("s", "mmap چه اثری دارد؟", token_budget=100)
+        self.assertEqual([item["content"] for item in related], [old_question])
+
     def test_context_bundle_uses_supplied_tokenizer_measurement(self):
         self.memory.add_message("s", "user", "parser token analysis", token_estimate=1)
         self.memory.add_message("s", "assistant", "parser token answer", token_estimate=1)

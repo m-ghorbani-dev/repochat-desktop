@@ -12,14 +12,16 @@ import tempfile
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from app.core.config import AppConfig
-from app.core.errors import IndexingError
+from app.core.errors import IndexingError, RepositoryIngestionError
 from app.indexing.cache import EmbeddingCache
+from app.parsers.extract import EXTRACTION_VERSION, extract_snapshot, read_verified_extraction
 
 
 INDEX_VERSION = "index-v2"
+CHUNK_ALIASES = "chunk_aliases.jsonl"
 CHUNK_BATCH_SIZE = 32
 VECTOR_WRITE_BATCH_SIZE = 4096
 
@@ -173,7 +175,7 @@ def _index_artifacts_complete(path: Path, expected_hash: str) -> bool:
         manifest = json.loads((path / "manifest.json").read_text(encoding="utf-8"))
         if manifest.get("index_hash") != expected_hash or manifest.get("index_version") != INDEX_VERSION:
             return False
-        required = ("chunks.jsonl", "symbols.jsonl", "repo_facts.json", "lexical.jsonl", "lexical_stats.json", "lexical_df.sqlite3", "vectors.f32", "dense.faiss")
+        required = ("chunks.jsonl", CHUNK_ALIASES, "symbols.jsonl", "repo_facts.json", "lexical.jsonl", "lexical_stats.json", "lexical_df.sqlite3", "vectors.f32", "dense.faiss")
         hashes = manifest.get("artifact_sha256", {})
         return all(
             (path / name).is_file()
@@ -222,6 +224,7 @@ def build_index(
     *,
     embedder: Any | None = None,
     embedding_device: str | None = None,
+    local_embedder_factory: Callable[[str], Any] | None = None,
     chunking: Any | None = None,
     batch_size: int = CHUNK_BATCH_SIZE,
     embedding_cache_max_bytes: int = 1024 * 1024 * 1024,
@@ -241,38 +244,37 @@ def build_index(
     if not snapshot.is_relative_to(repository_root):
         raise IndexingError("Repository snapshot is outside the managed data directory")
     try:
-        p04_path = config.data_dir / "extractions" / snapshot.parent.name / snapshot.name / "extract-v2"
+        repository_id, snapshot_hash = snapshot.parent.name, snapshot.name
+        p04_path = config.data_dir / "extractions" / repository_id / snapshot_hash / EXTRACTION_VERSION
         resolved_extractions = (config.data_dir / "extractions").resolve()
         if p04_path.is_symlink() or not p04_path.resolve(strict=True).is_relative_to(resolved_extractions):
             raise ValueError("P04 path is outside the managed data directory")
-        coverage = json.loads((p04_path / "coverage.json").read_text(encoding="utf-8"))
-        repository_id = str(coverage["repository_id"])
-        snapshot_hash = str(coverage["snapshot_hash"])
-        if snapshot.name != snapshot_hash or snapshot.parent.name != repository_id:
-            raise ValueError("P04 extraction identity does not match the snapshot")
+        try:
+            coverage = read_verified_extraction(p04_path, repository_id, snapshot_hash)
+        except (OSError, ValueError):
+            extract_snapshot(snapshot, config)
+            coverage = read_verified_extraction(p04_path, repository_id, snapshot_hash)
         documents_path = p04_path / "documents.jsonl"
         symbols_path = p04_path / "symbols.jsonl"
         relations_path = p04_path / "relations.jsonl"
-        if any(path.is_symlink() or not path.is_file() for path in (
-            documents_path, symbols_path, relations_path, p04_path / "repo_map.json"
-        )):
-            raise ValueError("P04 artifacts are incomplete")
         repo_map = json.loads((p04_path / "repo_map.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, RepositoryIngestionError) as exc:
         raise IndexingError("P04 extraction artifacts are missing or invalid") from exc
 
-    model = embedder if embedder is not None else _make_local_embedder(config, device=embedding_device)
+    if embedder is None:
+        model_path = config.embedding_model_path
+        if model_path is None:
+            raise IndexingError("Local embedding model path is not configured")
+        fingerprint = _model_fingerprint(model_path.resolve())
+        model = (local_embedder_factory(fingerprint) if local_embedder_factory is not None
+                 else _make_local_embedder(config, device=embedding_device))
+    else:
+        model = embedder
+        fingerprint = _json_hash({"test_or_custom_embedder": _embedder_spec(model)})
     dimension = int(model.dimension)
     if dimension < 1:
         raise IndexingError("Embedding dimension is invalid")
     spec = _embedder_spec(model)
-    model_path = config.embedding_model_path
-    if embedder is None:
-        if model_path is None:
-            raise IndexingError("Local embedding model path is not configured")
-        fingerprint = _model_fingerprint(model_path.resolve())
-    else:
-        fingerprint = _json_hash({"test_or_custom_embedder": spec})
     normalization = NormalizeConfig()
     chunk_options = chunking or ChunkingConfig(strategy="recursive", chunk_size=800, overlap=120)
     chunk_spec = chunk_options.to_dict()
@@ -285,11 +287,15 @@ def build_index(
         "repository_id": repository_id,
         "snapshot_hash": snapshot_hash,
         "parser_version": coverage.get("extraction_version", "unknown"),
+        "extraction_artifacts": {name: coverage["artifact_sha256"][name] for name in (
+            "documents.jsonl", "symbols.jsonl", "relations.jsonl", "repo_map.json",
+        )},
         "embedder": spec,
         "model_fingerprint": fingerprint,
         "normalization": normalization.to_dict(),
         "chunking": chunk_spec,
         "persian_rag_version": pr_version,
+        "content_deduplication": "exact-v1",
     }
     index_hash = _json_hash(key_parts)
     repo_index_root = _safe_index_root(config, repository_id)
@@ -303,8 +309,7 @@ def build_index(
         _register_index(config, old_manifest, destination)
         return IndexBuildResult(
             repository_id, snapshot_hash, index_hash, destination,
-            int(old_manifest["chunk_count"]), int(old_manifest.get("cache_hits", 0)),
-            int(old_manifest.get("newly_embedded", 0)),
+            int(old_manifest["chunk_count"]), int(old_manifest.get("cache_hits", 0)), 0,
             int(old_manifest.get("active_memory_estimate_bytes", 0)), True,
         )
 
@@ -319,6 +324,8 @@ def build_index(
     chunk_count = 0
     lexical_length_sum = 0
     lexical_df: dict[str, int] = {}
+    canonical_ids: dict[bytes, str] = {}
+    alias_count = 0
     language_by_path = {
         item.get("path"): item.get("language", "unknown")
         for item in repo_map.get("files", []) if isinstance(item, dict)
@@ -333,6 +340,7 @@ def build_index(
         cache = EmbeddingCache(cache_path, max_bytes=embedding_cache_max_bytes)
         with (
             (stage / "chunks.jsonl").open("w", encoding="utf-8", newline="\n") as chunks_file,
+            (stage / CHUNK_ALIASES).open("w", encoding="utf-8", newline="\n") as aliases_file,
             (stage / "lexical.jsonl").open("w", encoding="utf-8", newline="\n") as lexical_file,
             (stage / "vectors.f32").open("wb") as vectors_file,
         ):
@@ -368,12 +376,6 @@ def build_index(
                     vectors_by_key: dict[str, list[float]] = {}
                     missing_text_by_key: dict[str, str] = {}
                     for chunk, normalized, cache_key in zip(batch, normalized_batch, cache_keys, strict=True):
-                        cached = cached_batch.get(cache_key)
-                        if cached is not None:
-                            vectors_by_key[cache_key] = cached
-                            cache_hits += 1
-                        else:
-                            missing_text_by_key.setdefault(cache_key, normalized)
                         line_start = document.get("line_start")
                         line_end = document.get("line_end")
                         exact_offsets = offset_space == "raw_text"
@@ -385,7 +387,8 @@ def build_index(
                             start_line = end_line = None
                         else:
                             start_line = end_line = None
-                        material = f"{doc_id}\0{chunk.index}\0{hashlib.sha256(chunk.text.encode('utf-8')).hexdigest()}"
+                        text_hash = hashlib.sha256(chunk.text.encode("utf-8"))
+                        material = f"{doc_id}\0{chunk.index}\0{text_hash.hexdigest()}"
                         chunk_id = hashlib.sha256(material.encode("utf-8")).hexdigest()
                         metadata = {
                             "repository_id": repository_id,
@@ -407,6 +410,21 @@ def build_index(
                             "extraction_status": document.get("status", "parsed"),
                             "parser_version": key_parts["parser_version"],
                         }
+                        canonical_id = canonical_ids.setdefault(text_hash.digest(), chunk_id)
+                        if canonical_id != chunk_id:
+                            _write_json_line(aliases_file, {
+                                "chunk_id": chunk_id,
+                                "canonical_chunk_id": canonical_id,
+                                "metadata": metadata,
+                            })
+                            alias_count += 1
+                            continue
+                        cached = cached_batch.get(cache_key)
+                        if cached is not None:
+                            vectors_by_key[cache_key] = cached
+                            cache_hits += 1
+                        else:
+                            missing_text_by_key.setdefault(cache_key, normalized)
                         tokens = tokenize(normalized, normalize_text=False, config=normalization)
                         pending.append({
                             "chunk_id": chunk_id,
@@ -480,7 +498,7 @@ def build_index(
                 sorted(lexical_df.items()),
             )
         artifact_names = (
-            "chunks.jsonl", "symbols.jsonl", "repo_facts.json", "lexical.jsonl", "lexical_stats.json",
+            "chunks.jsonl", CHUNK_ALIASES, "symbols.jsonl", "repo_facts.json", "lexical.jsonl", "lexical_stats.json",
             "lexical_df.sqlite3", "vectors.f32", "dense.faiss",
         )
         artifact_bytes = {name: (stage / name).stat().st_size for name in artifact_names}
@@ -488,6 +506,7 @@ def build_index(
         active_estimate = (
             artifact_bytes["vectors.f32"] * 2
             + artifact_bytes["chunks.jsonl"] * 3
+            + artifact_bytes[CHUNK_ALIASES] * 3
             + artifact_bytes["lexical.jsonl"] * 4
             + artifact_bytes["symbols.jsonl"] * 2
             + artifact_bytes["repo_facts.json"]
@@ -502,6 +521,7 @@ def build_index(
             "created_at": datetime.now(timezone.utc).isoformat(),
             "dimension": dimension,
             "chunk_count": chunk_count,
+            "chunk_alias_count": alias_count,
             "cache_hits": cache_hits,
             "newly_embedded": newly_embedded,
             "embedding_cache_max_bytes": embedding_cache_max_bytes,

@@ -46,6 +46,20 @@ def _without_repetition_loops(candidate: AnswerCandidate, question: str | None =
     return replace(candidate, answer=cleaned)
 
 
+def _validate_attempt(
+    candidate: AnswerCandidate, pack: EvidencePack, prior_user_messages: tuple[str, ...],
+) -> tuple[AnswerCandidate, ValidationResult]:
+    if candidate.visible_evidence_ids is not None:
+        visible_ids = set(candidate.visible_evidence_ids)
+        pack = replace(pack, evidence=tuple(item for item in pack.evidence if item.chunk_id in visible_ids))
+    if not pack.evidence:
+        return candidate, ValidationResult(True, _abstention(localized_abstention(pack.query)), ())
+    candidate = _without_repetition_loops(candidate, pack.query)
+    candidate = bind_exact_command_citation(candidate, pack)
+    candidate = bind_inline_literal_citations(candidate, pack)
+    return candidate, validate_candidate(candidate, pack, prior_user_messages=prior_user_messages)
+
+
 def validate_or_repair(
     candidate: AnswerCandidate,
     evidence_pack: EvidencePack,
@@ -57,22 +71,15 @@ def validate_or_repair(
     if evidence_pack.insufficient_evidence or not evidence_pack.evidence:
         return SafetyOutcome(_abstention(localized_abstention(evidence_pack.query)), attempts=0)
 
-    candidate = _without_repetition_loops(candidate, evidence_pack.query)
-    candidate = bind_exact_command_citation(candidate, evidence_pack)
-    candidate = bind_inline_literal_citations(candidate, evidence_pack)
-    result = validate_candidate(candidate, evidence_pack, prior_user_messages=prior_user_messages)
+    candidate, result = _validate_attempt(candidate, evidence_pack, prior_user_messages)
     if result.accepted:
         return SafetyOutcome(result.response, attempts=1)
 
     errors = result.errors
     if repair is not None:
         try:
-            repaired = _without_repetition_loops(repair(candidate, errors, evidence_pack), evidence_pack.query)
-            repaired = bind_exact_command_citation(repaired, evidence_pack)
-            repaired = bind_inline_literal_citations(repaired, evidence_pack)
-            repaired_result = validate_candidate(
-                repaired, evidence_pack, prior_user_messages=prior_user_messages,
-            )
+            repaired = repair(candidate, errors, evidence_pack)
+            _, repaired_result = _validate_attempt(repaired, evidence_pack, prior_user_messages)
         except Exception:
             repaired_result = ValidationResult(False, None, ("repair_failed",))
         if repaired_result.accepted:

@@ -9,11 +9,18 @@ import sqlite3
 import uuid
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
 
 from app.core.errors import StorageError
+
+
+_CONTEXT_STOP_WORDS = frozenset((
+    "a an and are as at be by can do does for from how in is it of on or that the this to was were what when where which who will with "
+    "از است اگر اما این آن برای بر با به تا چه چطور چگونه در را که کدام می شد شده شود هستند بود باشد کند کنند یا"
+).split())
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,7 +73,8 @@ class SummarySegment:
 
 
 def _terms(text: str) -> set[str]:
-    return {term.casefold() for term in re.findall(r"[\w.-]+", text) if len(term) > 1}
+    words = re.findall(r"[\w.-]+", text.casefold())
+    return {word for word in words if len(word) > 1 and word not in _CONTEXT_STOP_WORDS}
 
 
 class ConversationMemory:
@@ -126,6 +134,7 @@ class ConversationMemory:
         self, session_id: str, role: str, content: str, *, repo_hash: str | None = None,
         citations: Iterable[str] = (), status: str = "complete", token_estimate: int | None = None,
         message_id: str | None = None, workflow_job_id: str | None = None,
+        connection: sqlite3.Connection | None = None,
     ) -> ChatMessage:
         if not session_id.strip() or role not in {"user", "assistant"} or not content.strip():
             raise ValueError("session_id, supported role, and non-empty content are required")
@@ -134,14 +143,18 @@ class ConversationMemory:
             raise ValueError("token_estimate must be non-negative")
         message_id = message_id or str(uuid.uuid4())
         try:
-            with self._connect() as connection:
-                connection.execute(
+            with (self._connect() if connection is None else nullcontext(connection)) as connection:
+                session = connection.execute(
                     """INSERT INTO chat_sessions(session_id, title, repo_hash)
                        VALUES (?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET
                        updated_at=CURRENT_TIMESTAMP,
-                       repo_hash=COALESCE(excluded.repo_hash, chat_sessions.repo_hash)""",
+                       repo_hash=COALESCE(chat_sessions.repo_hash, excluded.repo_hash)
+                       WHERE chat_sessions.repo_hash IS NULL OR excluded.repo_hash IS NULL
+                          OR chat_sessions.repo_hash = excluded.repo_hash""",
                     (session_id, "گفت‌وگوی قبلی" if role == "assistant" else content[:160], repo_hash),
                 )
+                if session.rowcount != 1:
+                    raise ValueError("گفت‌وگو به snapshot دیگری متصل است.")
                 connection.execute(
                     """INSERT OR IGNORE INTO chat_messages
                        (id, session_id, role, content, repo_hash, citations_json, status, token_estimate, workflow_job_id)
@@ -200,6 +213,7 @@ class ConversationMemory:
         self, session_id: str, question: str, *, token_budget: int,
         count_tokens: Callable[[Sequence[dict[str, str]]], int] | None = None,
         recent_limit: int = 8,
+        exclude_workflow_job_id: str | None = None,
     ) -> tuple[dict[str, str], ...]:
         """Select related history, preferring the latest raw messages within budget."""
         if token_budget < 0 or recent_limit < 0:
@@ -208,6 +222,8 @@ class ConversationMemory:
         if not current_terms or token_budget == 0:
             return ()
         history = self.list_messages(session_id, limit=1000)
+        if exclude_workflow_job_id is not None:
+            history = [item for item in history if item.workflow_job_id != exclude_workflow_job_id]
         recent_start = max(0, len(history) - recent_limit)
         candidates = []
         for index, message in enumerate(history):
@@ -231,13 +247,14 @@ class ConversationMemory:
         count_tokens: Callable[[Sequence[dict[str, str]]], int],
         recent_limit: int = 8,
         cache_version: str = "context-v1",
+        exclude_workflow_job_id: str | None = None,
     ) -> ContextBundle:
         """Create a request-scoped history bundle measured by the selected model tokenizer."""
         if not cache_version.strip():
             raise ValueError("cache_version must not be empty")
         history = self.select_relevant(
             session_id, question, token_budget=history_token_budget, count_tokens=count_tokens,
-            recent_limit=recent_limit,
+            recent_limit=recent_limit, exclude_workflow_job_id=exclude_workflow_job_id,
         )
         summaries = self.select_summary_segments(
             session_id, question, token_budget=max(0, history_token_budget - (count_tokens(history) if history else 0)),

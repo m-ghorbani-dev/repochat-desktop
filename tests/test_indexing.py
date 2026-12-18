@@ -13,6 +13,7 @@ from app.indexing import ActiveIndexCache, build_index
 from app.indexing.cache import EmbeddingCache
 from app.parsers import extract_snapshot
 from app.repositories.ingest import ingest_directory
+from app.retrieval import RetrievalService
 
 
 class FakeEmbedder:
@@ -117,18 +118,33 @@ class IndexingTests(unittest.TestCase):
         self.assertEqual(manifest["embedder"]["model"], "fake-e5-v1")
         self.assertTrue(manifest["model_fingerprint"])
 
-    def test_duplicate_content_reuses_one_embedding_but_keeps_separate_sources(self):
-        contents = "یک متن مشترک برای محاسبهٔ embedding و ایندکس.\n"
-        (self.source / "a.txt").write_text(contents, encoding="utf-8")
-        (self.source / "b.txt").write_text(contents, encoding="utf-8")
+    def test_duplicate_content_is_indexed_once_and_preserves_named_sources(self):
+        contents = "def search_repository():\n    return 'vector search'\n"
+        (self.source / "a.py").write_text(contents, encoding="utf-8")
+        (self.source / "b.py").write_text(contents, encoding="utf-8")
         snapshot = self._prepare_snapshot()
         embedder = FakeEmbedder()
         result = build_index(snapshot, self.config, embedder=embedder, batch_size=32)
-        self.assertEqual(result.chunk_count, 2)
+        self.assertEqual(result.chunk_count, 1)
         self.assertEqual(embedder.calls, 1)
-        rows = [json.loads(line) for line in (result.index_path / "chunks.jsonl").read_text(encoding="utf-8").splitlines()]
-        self.assertEqual({row["metadata"]["path"] for row in rows}, {"a.txt", "b.txt"})
-        self.assertEqual(len({row["chunk_id"] for row in rows}), 2)
+        manifest = json.loads((result.index_path / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["chunk_alias_count"], 1)
+        for config in (self.config, replace(self.config, memory_budget_bytes=1)):
+            with self.subTest(memory_budget_bytes=config.memory_budget_bytes), ActiveIndexCache(config) as manager:
+                active = manager.activate(result.index_path)
+                dense = active.search_dense(embedder.embed_query("vector search"), k=5)
+                lexical = active.search_lexical("vector search", k=5)
+                self.assertEqual(len(dense), 1)
+                self.assertEqual(len(lexical), 1)
+                alias = active.fetch_chunks_for_span("b.py", 1, 2)
+                self.assertEqual(alias[0]["metadata"]["path"], "b.py")
+                self.assertEqual(alias[0]["text"], dense[0]["text"])
+                self.assertNotEqual(alias[0]["chunk_id"], dense[0]["chunk_id"])
+                pack = RetrievalService(active, embedder).retrieve(
+                    "What does b.py say about vector search?", repo_hash=result.snapshot_hash,
+                )
+                self.assertEqual(pack.evidence[0].path, "b.py")
+                self.assertIn("path_bm25", pack.evidence[0].score_metadata)
 
     def test_unchanged_chunk_reuses_embedding_in_new_snapshot(self):
         (self.source / "stable.md").write_text("متن ثابت برای reuse.\n", encoding="utf-8")

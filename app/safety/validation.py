@@ -14,13 +14,15 @@ from app.retrieval.service import Evidence, EvidencePack
 
 AnswerStatus = Literal["answered", "abstained"]
 _SAFE_RELATIVE_PATH = re.compile(r"^[^\\\x00]+$")
-_NUMBER_PATTERN = re.compile(r"(?<!\w)[\d۰-۹٠-٩]+(?:[.,٫٬][\d۰-۹٠-٩]+)*(?!\w)")
+_NUMBER_PATTERN = re.compile(r"(?<!\w)\d+(?:[.,٫٬]\d+)*")
 _LIST_NUMBER = re.compile(r"(?m)(?<!\w)\d+[.)](?=\s)")
 _NUMBER_UNIT = re.compile(
-    r"^\s*(%|percent(?:age)?|seconds?|secs?|s(?=\W|$)|milliseconds?|ms|minutes?|mins?|hours?|h(?=\W|$)|"
-    r"bytes?|KB|MB|GB|ثانیه|میلی\s?ثانیه|دقیقه|ساعت|کیلوبایت|مگابایت|گیگابایت|درصد)",
+    r"^\s*(%|percent(?:age)?|seconds?|secs?|s|milliseconds?|ms|minutes?|mins?|hours?|h|"
+    r"bytes?|[KMG]i?B|بایت|ثانیه|میلی\s?ثانیه|دقیقه|ساعت|کیلوبایت|مگابایت|گیگابایت|درصد)(?!\w)",
     re.IGNORECASE,
 )
+_BYTE_ASSIGNMENT_KEY = re.compile(r"\b(?:bytes|[A-Za-z_]\w*_bytes)[ \t]*=[ \t]*$")
+_ASSIGNMENT_VALUE_END = re.compile(r"^[ \t]*(?:$|[\r\n#,;)\]}])")
 _INLINE_LITERAL = re.compile(r"`([^`]+)`")
 _ANSWER_WORD = re.compile(r"[A-Za-z][A-Za-z0-9_-]*|[\u0600-\u06ff]{2,}")
 _GENERIC_WORDS = {
@@ -36,6 +38,7 @@ _NUMERIC_QUESTION = re.compile(
 )
 _COMMAND_QUESTION = re.compile(r"\b(?:command|invocation)\b|\bcommands?\b|دستور|فرمان", re.IGNORECASE)
 _COMMAND_WORD = re.compile(r"--[A-Za-z][A-Za-z0-9_-]*|[A-Za-z][A-Za-z0-9_.-]*")
+_PYTHON_CALL = re.compile(r"(?:return\s+)?[A-Za-z_][\w.]*\([^\n]*\)")
 
 
 def localized_abstention(question: str) -> str:
@@ -77,15 +80,24 @@ def _canonical_number(value: str) -> str:
 
 def _unsupported_answer_numbers(answer: str, cited_text: str) -> bool:
     answer_without_list_markers = _LIST_NUMBER.sub(" ", answer)
-    def claims(text: str) -> list[tuple[str, str | None]]:
+
+    def claims(text: str, *, source: bool = False) -> list[tuple[str, str | None]]:
         found = []
         for match in _NUMBER_PATTERN.finditer(text):
-            unit_match = _NUMBER_UNIT.match(text[match.end():])
+            suffix = text[match.end():]
+            unit_match = _NUMBER_UNIT.match(suffix)
             unit = unit_match.group(1).casefold().replace(" ", "") if unit_match else None
+            if unit is None and re.match(r"\w", suffix):
+                continue  # A numeric prefix in an identifier is not a quantity.
+            if unit in {"byte", "bytes", "بایت"} or (
+                unit is None and source and _ASSIGNMENT_VALUE_END.match(suffix)
+                and _BYTE_ASSIGNMENT_KEY.search(text[:match.start()])
+            ):
+                unit = "bytes"
             found.append((_canonical_number(match.group(0)), unit))
         return found
 
-    cited_claims = claims(cited_text)
+    cited_claims = claims(cited_text, source=True)
     cited_numbers = {number for number, _unit in cited_claims}
     cited_number_units = set(cited_claims)
     for number, unit in claims(answer_without_list_markers):
@@ -226,6 +238,15 @@ def bind_inline_literal_citations(candidate: AnswerCandidate, evidence_pack: Evi
 
 
 def _command_claim_supported(answer: str, cited_text: str) -> bool:
+    statement = answer.strip().strip("`'\" .")
+    literals = _INLINE_LITERAL.findall(answer)
+    if _PYTHON_CALL.fullmatch(statement):
+        return False
+    if literals and all(_PYTHON_CALL.fullmatch(literal.strip()) for literal in literals):
+        return False
+    answer = _INLINE_LITERAL.sub(
+        lambda match: " " if _PYTHON_CALL.fullmatch(match[1].strip()) else match[0], answer
+    )
     words = _COMMAND_WORD.findall(answer)
     if not words:
         return False

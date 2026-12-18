@@ -151,5 +151,93 @@ class RepositoryIngestionTests(unittest.TestCase):
         self.assertIn("main.py", entries)
         self.assertEqual(entries["models"]["reason"], "application_model_directory")
         self.assertFalse(any(path.startswith("models/") for path in entries))
+
+    def test_import_policy_excludes_only_listed_paths_and_preserves_small_sources(self):
+        source = self.root / "repo"
+        paths = {
+            ".repochatignore": "# Import the root project only\nvendor/project/\nconfig.toml\n",
+            "vendor/project/README.md": "separate project",
+            "vendor/keep.txt": "keep",
+            ".pytest_cache/cache.txt": "generated",
+            "data/schema.sql": "SELECT 1;",
+            "config.toml": "local = true",
+            "config.example.toml": "a=1",
+            "empty.txt": "",
+        }
+        for name, content in paths.items():
+            path = source / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+        result = ingest_directory(source, self.config)
+        entries = {entry["path"]: entry for entry in result.manifest["files"]}
+        self.assertEqual(entries["vendor/project"]["reason"], "repository_import_policy")
+        self.assertEqual(entries["config.toml"]["reason"], "repository_import_policy")
+        self.assertEqual(entries[".pytest_cache"]["reason"], "cache_directory")
+        self.assertEqual(entries["empty.txt"]["reason"], "empty_file")
+        self.assertEqual(entries["data/schema.sql"]["status"], "accepted")
+        self.assertEqual(entries["config.example.toml"]["status"], "accepted")
+        self.assertEqual(entries["vendor/keep.txt"]["status"], "accepted")
+        self.assertNotIn("vendor/project/README.md", entries)
+        self.assertTrue(ingest_directory(source / "vendor/project", self.config).manifest["summary"]["accepted"])
+
+    def test_zip_uses_import_policy_with_or_without_a_repository_wrapper(self):
+        for prefix in ("", "repo-main/"):
+            with self.subTest(prefix=prefix):
+                archive_path = self.root / "repo.zip"
+                with zipfile.ZipFile(archive_path, "w") as archive:
+                    archive.writestr(prefix + ".repochatignore", "vendor/dep/\n")
+                    archive.writestr(prefix + "vendor/dep/guide.md", "dependency guide")
+                    archive.writestr(prefix + "README.md", "main guide")
+                    archive.writestr(prefix + ".ruff_cache/cache.txt", "cache")
+                    archive.writestr(prefix + "empty.txt", "")
+                entries = {
+                    row["path"]: row for row in ingest_zip(archive_path, self.config).manifest["files"]
+                }
+                self.assertEqual(entries[prefix + "vendor/dep/guide.md"]["reason"], "repository_import_policy")
+                self.assertEqual(entries[prefix + ".ruff_cache/cache.txt"]["reason"], "cache_directory")
+                self.assertEqual(entries[prefix + "empty.txt"]["reason"], "empty_file")
+                self.assertEqual(entries[prefix + "README.md"]["status"], "accepted")
+
+    def test_include_scope_applies_before_snapshot_copy_in_directory_and_zip(self):
+        contents = {
+            ".repochatignore": "include: src/core/\ninclude: docs/guide.md\nsrc/core/fixture.txt\n",
+            "src/core/main.py": "print('included')",
+            "src/core/fixture.txt": "explicitly excluded",
+            "src/core_extra/main.py": "outside the selected directory",
+            "docs/guide.md": "included guide",
+            "docs/evaluation/questions.json": "excluded evaluation set",
+        }
+        source = self.root / "scope"
+        for name, text in contents.items():
+            path = source / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        archive_path = self.root / "scope.zip"
+        with zipfile.ZipFile(archive_path, "w") as archive:
+            for name, text in contents.items():
+                archive.writestr("scope/" + name, text)
+        for result, prefix in ((ingest_directory(source, self.config), ""),
+                               (ingest_zip(archive_path, self.config), "scope/")):
+            with self.subTest(prefix=prefix):
+                entries = {row["path"].removeprefix(prefix): row for row in result.manifest["files"]}
+                self.assertEqual(
+                    {name for name, row in entries.items() if row["status"] == "accepted"},
+                    {"src/core/main.py", "docs/guide.md"},
+                )
+                self.assertEqual(entries["src/core/fixture.txt"]["reason"], "repository_import_policy")
+                outside = "src/core_extra/main.py" if prefix else "src/core_extra"
+                self.assertEqual(entries[outside]["reason"], "outside_repository_scope")
+                self.assertFalse((result.snapshot_path / "source" / prefix / "docs/evaluation").exists())
+
+    def test_include_scope_that_matches_no_file_fails_without_registering_a_snapshot(self):
+        source = self.root / "wrong-scope"
+        source.mkdir()
+        (source / ".repochatignore").write_text("include: missing/\n", encoding="utf-8")
+        (source / "guide.md").write_text("keep the data directory untouched", encoding="utf-8")
+        with self.assertRaisesRegex(RepositoryIngestionError, "include paths"):
+            ingest_directory(source, self.config)
+        self.assertEqual(list((self.config.data_dir / "repositories").iterdir()), [])
+
+
 if __name__ == "__main__":
     unittest.main()

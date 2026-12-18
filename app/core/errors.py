@@ -61,6 +61,11 @@ class RepositoryIngestionError(AppError):
     default_user_message = "ورود مخزن انجام نشد؛ ورودی یا محدودیت‌های آن را بررسی کنید."
 
 
+class RepositoryScopeError(RepositoryIngestionError):
+    default_code = "empty_repository_scope"
+    default_user_message = "هیچ فایل قابل قبولی در محدودهٔ انتخابی پیدا نشد؛ مسیرهای include در ‎.repochatignore‎ را بررسی کنید."
+
+
 class IndexingError(AppError):
     """A repository index could not be built or activated safely."""
 

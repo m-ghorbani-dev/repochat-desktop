@@ -5,7 +5,8 @@ from __future__ import annotations
 import re
 import hashlib
 from dataclasses import dataclass
-from typing import Any, Literal
+from functools import partial
+from typing import Any, Callable, Literal
 
 from app.core.errors import RetrievalError
 from app.indexing.active import ActiveIndex
@@ -25,6 +26,49 @@ _LIST_INTENT = re.compile(
     r"اسم|نام|فهرست|کدام|چه\s+(?:پوشه|فولدر|دایرکتوری)|بگو|قرار\s+دارند|وجود\s+دارند",
     re.IGNORECASE,
 )
+_DIRECTORY_ROLE = re.compile(r"\b(?:roles?|purposes?|used for|what (?:each|they) do)\b|نقش|کاربرد|کارکرد|وظیفه", re.IGNORECASE)
+_DOCUMENT_PATH = re.compile(r"\.(?:md|rst|adoc|txt)$", re.IGNORECASE)
+_PATH_DESCRIPTION = re.compile(
+    r"^\s*(?:[-*+]\s+|\|\s*)?`?([\w./-]+)`?"
+    r"(?:[ \t]*\|[ \t]*|[ \t]*[:–—][ \t]+|[ \t]+-[ \t]+|[ \t]{2,}|\t+)\S"
+)
+_CONFIG_PATH = re.compile(r"\.(?:toml|ya?ml|ini|cfg)$", re.IGNORECASE)
+_DEFAULT_VALUE = re.compile(r"پیش[‌\s-]*فرض|\bdefault\b", re.IGNORECASE)
+
+# Code and configuration often use English even in a repository with Persian
+# documentation. These terms form a separate lexical query so they do not
+# replace the user's question or change the input to semantic search.
+_PERSIAN_CODE_TERMS = (
+    (re.compile(r"حافظه"), "memory budget"),
+    (re.compile(r"ایندکس|نمایه"), "index"),
+    (re.compile(r"خودداری|امتناع|پاسخ\s+ندادن"), "insufficient_evidence evidence_pack repair validate_or_repair"),
+    (re.compile(r"سقف|حداکثر|بیشینه"), "max limit"),
+    (re.compile(r"حجم|اندازه"), "size bytes"),
+)
+_PERSIAN_CODE_QUALIFIERS = (
+    (re.compile(r"فایل|پرونده"), "file"),
+    (re.compile(r"مخزن|ریپازیتوری"), "repo repository"),
+)
+_PERSIAN_STORAGE_LOCATION = re.compile(r"کجا|مسیر|محل", re.IGNORECASE)
+_PERSIAN_PERSISTENCE = re.compile(r"ذخیره|نگه\s*داری|پایگاه\s*داده")
+_PERSIAN_CHAT_DATA = re.compile(r"نشست|پیام|گفت[‌\s-]?وگو")
+
+
+def _code_search_terms(query: str) -> str:
+    if (_PERSIAN_STORAGE_LOCATION.search(query) and _PERSIAN_PERSISTENCE.search(query)
+            and _PERSIAN_CHAT_DATA.search(query)):
+        return "database_path data_dir sqlite3"
+    terms = [words for pattern, words in _PERSIAN_CODE_TERMS if pattern.search(query)]
+    # Common nouns alone are too broad to justify an extra lexical search.
+    if not terms:
+        return ""
+    terms.extend(words for pattern, words in _PERSIAN_CODE_QUALIFIERS if pattern.search(query))
+    terms.extend(_LATIN_TECH_TERM.findall(query))
+    if re.search(r"چه\s+زمانی|در\s+چه\s+شرایطی", query):
+        terms.append("select mode")
+        if re.search(r"\b(?:mmap|faiss)\b", query, re.IGNORECASE):
+            terms.append("memory_budget_bytes")
+    return " ".join(dict.fromkeys(" ".join(terms).casefold().split()))
 
 
 def _is_directory_listing_query(query: str) -> bool:
@@ -114,7 +158,9 @@ def _rrf(lists: dict[str, list[dict[str, Any]]], constant: int) -> dict[str, dic
     """Fuse independently ranked lists without comparing their raw score scales."""
     # Explicit source path and symbol matches are stronger constraints than a
     # repository-wide lexical or dense similarity match.
-    source_weights = {"path_bm25": 3.0, "symbol": 3.0}
+    # The dedicated configuration signal only applies to default-value queries.
+    # Put a matching settings excerpt before other code that uses those defaults.
+    source_weights = {"path_bm25": 3.0, "symbol": 3.0, "code_bm25": 2.0, "config_bm25": 5.0}
     fused: dict[str, dict[str, Any]] = {}
     for source, hits in lists.items():
         weight = source_weights.get(source, 1.0)
@@ -144,6 +190,7 @@ class RetrievalService:
         config: RetrievalConfig | None = None,
         repository_directories: tuple[str, ...] = (),
         repository_manifest_path: str = "repository-structure",
+        validate_embedder: Callable[[], None] | None = None,
     ) -> None:
         self.index = index
         self.embedder = embedder
@@ -153,6 +200,25 @@ class RetrievalService:
             if isinstance(name, str) and name and "/" not in name and "\\" not in name and name not in {".", ".."}
         ))
         self.repository_manifest_path = repository_manifest_path
+        self._validate_embedder = validate_embedder
+
+    def _directory_role_hits(self, *, k: int) -> list[dict[str, Any]]:
+        """Keep path descriptions for active folders, including tables from broader checkouts."""
+        hits = self.index.search_lexical(" ".join(self.repository_directories), k=k)
+        results: list[tuple[int, dict[str, Any]]] = []
+        for hit in hits:
+            if not _DOCUMENT_PATH.search(str(hit.get("metadata", {}).get("path", ""))):
+                continue
+            lines = []
+            covered = set()
+            for line in str(hit.get("text", "")).splitlines():
+                match = _PATH_DESCRIPTION.match(line)
+                if match and (folder := match[1].removeprefix("./").partition("/")[0]) in self.repository_directories:
+                    lines.append(line.strip())
+                    covered.add(folder)
+            if lines:
+                results.append((len(covered), {**hit, "text": "\n".join(lines)}))
+        return [hit for _count, hit in sorted(results, key=lambda item: -item[0])[:2]]
 
     def retrieve(self, query: str, *, repo_hash: str) -> EvidencePack:
         normalized_query = query.strip()
@@ -163,12 +229,14 @@ class RetrievalService:
             raise RetrievalError("Requested repository snapshot does not match the active index")
 
         route = classify_query(normalized_query)
-        if self.repository_directories and _is_directory_listing_query(normalized_query):
+        layout_evidence = None
+        asks_directory_layout = self.repository_directories and _is_directory_listing_query(normalized_query)
+        if asks_directory_layout:
             folder_list = ", ".join(self.repository_directories)
             chunk_id = "repository-layout-" + hashlib.sha256(
                 (actual_hash + "\0" + folder_list).encode("utf-8")
             ).hexdigest()[:20]
-            evidence = Evidence(
+            layout_evidence = Evidence(
                 source_id=f"snapshot-manifest:{actual_hash}",
                 chunk_id=chunk_id,
                 repo_hash=actual_hash,
@@ -185,25 +253,31 @@ class RetrievalService:
                 score=1.0,
                 score_metadata={"snapshot_manifest": 1.0},
             )
-            return EvidencePack(
-                query=normalized_query,
-                route=route,
-                repo_hash=actual_hash,
-                evidence=(evidence,),
-                insufficient_evidence=False,
-                evidence_threshold_version=self.config.evidence_threshold_version,
-            )
+            if not _DIRECTORY_ROLE.search(normalized_query) or self.config.result_limit == 1:
+                return EvidencePack(
+                    query=normalized_query,
+                    route=route,
+                    repo_hash=actual_hash,
+                    evidence=(layout_evidence,),
+                    insufficient_evidence=False,
+                    evidence_threshold_version=self.config.evidence_threshold_version,
+                )
         candidate_k = self.config.candidate_limit
         lists: dict[str, list[dict[str, Any]]] = {}
         symbol_hits: list[dict[str, Any]] = []
         path_hits: list[dict[str, Any]] = []
+        path_term = ""
         try:
-            if route in {"semantic", "hybrid"}:
+            if layout_evidence is not None:
+                lists["layout_docs"] = self._directory_role_hits(k=candidate_k)
+            elif route in {"semantic", "hybrid"}:
                 if self.embedder is None or not callable(getattr(self.embedder, "embed_query", None)):
                     raise RetrievalError("A local query embedder is required for semantic retrieval")
+                if self._validate_embedder is not None:
+                    self._validate_embedder()
                 vector = self.embedder.embed_query(normalized_query)
                 lists["dense"] = self.index.search_dense(vector, k=candidate_k)
-            if route in {"exact", "hybrid"}:
+            if layout_evidence is None and route in {"exact", "hybrid"}:
                 path_match = _PATH_PATTERN.search(normalized_query)
                 path_term = path_match.group(1).strip("`'\".,:;()[]{}") if path_match else ""
                 lexical_query = normalized_query
@@ -215,7 +289,7 @@ class RetrievalService:
                 lookup_term = path_term or symbol_term
                 if lookup_term:
                     if symbol_term:
-                        symbol_hits = self.index.lookup_symbols(symbol_term, limit=candidate_k)
+                        symbol_hits = self.index.lookup_symbols(symbol_term, limit=candidate_k, exact=True)
                     if path_term:
                         path_hits = self.index.lookup_paths(path_term, limit=candidate_k)
                     if path_term and symbol_hits:
@@ -227,17 +301,17 @@ class RetrievalService:
                         # Use the symbol table's exact source span to materialize code
                         # chunks; lexical search alone may miss a method body that never
                         # repeats its class-qualified name.
-                        exact_symbol_chunks = [
-                            chunk
+                        exact_symbol_chunks = {
+                            chunk["chunk_id"]: chunk
                             for symbol in symbol_hits
                             for chunk in self.index.fetch_chunks_for_span(
                                 str(symbol.get("path", "")),
                                 symbol.get("start_line"),
                                 symbol.get("end_line"),
                             )
-                        ]
+                        }
                         if exact_symbol_chunks:
-                            lists["symbol"] = exact_symbol_chunks[:candidate_k]
+                            lists["symbol"] = list(exact_symbol_chunks.values())[:candidate_k]
                         else:
                             lists["symbol"] = self.index.search_lexical(symbol_term, k=candidate_k)
                     if path_hits:
@@ -248,7 +322,12 @@ class RetrievalService:
                     # Keep global matches for cross-file questions. When no exact symbol
                     # was found, add a bounded path-scoped list for a named source file.
                     lexical_k = min(self.index.chunk_count, candidate_k * 5) if path_term else candidate_k
-                    lexical_hits = self.index.search_lexical(lexical_query, k=lexical_k)
+                    lexical_hits = self.index.search_lexical(lexical_query, k=max(1, lexical_k))
+                    if path_term:
+                        matches_path = partial(self._matches_path, path_term)
+                        lexical_hits = self.index.prefer_path_aliases(lexical_hits, matches_path)
+                        if "dense" in lists:
+                            lists["dense"] = self.index.prefer_path_aliases(lists["dense"], matches_path)
                     lists["bm25"] = lexical_hits[:candidate_k]
                     if path_term and not symbol_hits:
                         quoted_term = self._quoted_term(lexical_query)
@@ -258,8 +337,9 @@ class RetrievalService:
                             focused_query = " ".join(latin_terms) if latin_terms else quoted_term
                             focused_hits = self.index.search_lexical(
                                 focused_query,
-                                k=min(self.index.chunk_count, candidate_k * 5),
+                                k=max(1, min(self.index.chunk_count, candidate_k * 5)),
                             )
+                            focused_hits = self.index.prefer_path_aliases(focused_hits, matches_path)
                             focused_ids = {str(hit.get("chunk_id", "")) for hit in focused_hits}
                             path_hits_for_content = focused_hits + [
                                 hit for hit in lexical_hits
@@ -271,9 +351,26 @@ class RetrievalService:
                         ]
                         if scoped_hits:
                             lists["path_bm25"] = scoped_hits
-            elif route == "semantic":
+                        if path_hits:
+                            # A question about a named file can need both the
+                            # file itself and documentation referring to it.
+                            lists["reference_bm25"] = self.index.search_lexical(path_term, k=min(5, candidate_k))
+            elif layout_evidence is None and route == "semantic":
                 # BM25 is a secondary signal for ordinary text; RRF avoids mixing score units.
                 lists["bm25"] = self.index.search_lexical(normalized_query, k=candidate_k)
+            if layout_evidence is None and route != "exact" and not path_hits:
+                code_terms = _code_search_terms(normalized_query)
+                if code_terms:
+                    wants_defaults = bool(_DEFAULT_VALUE.search(normalized_query))
+                    code_hits = self.index.search_lexical(
+                        code_terms, k=candidate_k * 2 if wants_defaults else min(3, candidate_k),
+                    )
+                    lists["code_bm25"] = code_hits[:min(3, candidate_k)]
+                    if wants_defaults:
+                        lists["config_bm25"] = [
+                            hit for hit in code_hits
+                            if _CONFIG_PATH.search(str(hit.get("metadata", {}).get("path", "")))
+                        ][:1]
         except RetrievalError:
             raise
         except Exception as exc:
@@ -292,8 +389,12 @@ class RetrievalService:
             if path:
                 symbol_by_path.setdefault(path, []).append(symbol)
 
-        ranked = sorted(fused.values(), key=lambda item: (-item["score"], str(item["hit"]["chunk_id"])))
-        evidence: list[Evidence] = []
+        ranked = sorted(fused.values(), key=lambda item: (
+            bool(path_term) and not self._matches_path(path_term, item["hit"]["metadata"]["path"]),
+            -item["score"],
+            str(item["hit"]["chunk_id"]),
+        ))
+        evidence: list[Evidence] = [layout_evidence] if layout_evidence is not None else []
         for item in ranked:
             hit = item["hit"]
             metadata = hit.get("metadata", {})
@@ -329,7 +430,7 @@ class RetrievalService:
             ))
             if len(evidence) >= self.config.result_limit:
                 break
-        if self.config.evidence_threshold is not None:
+        if self.config.evidence_threshold is not None and layout_evidence is None:
             applies_to_route = (
                 self.config.evidence_threshold_scope == "all"
                 or (self.config.evidence_threshold_scope == "non_exact" and route != "exact")

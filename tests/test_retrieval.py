@@ -47,7 +47,9 @@ class RetrievalTests(unittest.TestCase):
             encoding="utf-8",
         )
         (self.source / "guide.md").write_text(
-            "# Repository search\n\nThe search repository function finds matching source chunks.\n",
+            "# Repository search\n\nThe search repository function finds matching source chunks.\n\n"
+            "The maximum file size is 1024 bytes.\n"
+            "| search/ | Search implementation |\n| legacy/ | Removed implementation |\n",
             encoding="utf-8",
         )
         ingested = ingest_directory(self.source, self.config)
@@ -92,6 +94,14 @@ class RetrievalTests(unittest.TestCase):
             RetrievalService._exact_term("Explain `RAGPipeline.build_prompt`"),
             "RAGPipeline.build_prompt",
         )
+
+    def test_substring_of_path_or_symbol_does_not_get_exact_symbol_rank(self):
+        self.assertTrue(self.index.lookup_symbols("search_repo"))
+        result = self.service.retrieve(
+            "What does `search_repo` do?", repo_hash=self.index.manifest["snapshot_hash"]
+        )
+        self.assertTrue(result.evidence)
+        self.assertTrue(all("symbol" not in item.score_metadata for item in result.evidence))
 
     def test_exact_path_lookup_returns_chunk_excerpt(self):
         result = self.service.retrieve("guide.md", repo_hash=self.index.manifest["snapshot_hash"])
@@ -223,6 +233,27 @@ class RetrievalTests(unittest.TestCase):
         self.assertEqual(pack.evidence[0].path, "data/repositories/repository/manifest.json")
         self.assertTrue(_is_directory_listing_query("Which folders are at the repository root?"))
         self.assertFalse(_is_directory_listing_query("What does the src folder contain?"))
+
+    def test_directory_roles_get_documentation_alongside_the_snapshot_listing(self):
+        service = RetrievalService(self.index, None, repository_directories=("search",))
+        pack = service.retrieve(
+            "پوشه‌های ریشه کدام‌اند و هرکدام چه نقشی دارند؟",
+            repo_hash=self.index.manifest["snapshot_hash"],
+        )
+        self.assertEqual([item.path for item in pack.evidence], ["repository-structure", "guide.md"])
+        self.assertIn("Search implementation", pack.evidence[1].excerpt)
+        self.assertNotIn("legacy", pack.evidence[1].excerpt)
+
+    def test_persian_technical_question_adds_a_separate_english_lexical_signal(self):
+        pack = self.service.retrieve(
+            "حداکثر اندازهٔ فایل چقدر است؟",
+            repo_hash=self.index.manifest["snapshot_hash"],
+        )
+        self.assertEqual(pack.route, "semantic")
+        self.assertTrue(any(
+            item.path == "guide.md" and "code_bm25" in item.score_metadata and "1024 bytes" in item.excerpt
+            for item in pack.evidence
+        ))
 
 
 if __name__ == "__main__":

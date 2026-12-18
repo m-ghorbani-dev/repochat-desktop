@@ -7,7 +7,7 @@ import sqlite3
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from app.core.errors import StorageError
 
@@ -90,15 +90,60 @@ class WorkflowJobStore:
     def request_cancel(self, job_id: str) -> bool:
         with self._connect() as connection:
             cursor = connection.execute(
-                "UPDATE workflow_jobs SET cancel_requested = 1, status = CASE WHEN status = 'queued' THEN 'cancelled' ELSE 'cancel_requested' END, updated_at = CURRENT_TIMESTAMP WHERE job_id = ? AND status IN ('queued', 'running', 'cancel_requested')",
+                """UPDATE workflow_jobs SET cancel_requested = 1,
+                   stage = CASE WHEN status = 'queued' THEN 'cancelled' ELSE stage END,
+                   status = CASE WHEN status = 'queued' THEN 'cancelled' ELSE 'cancel_requested' END,
+                   updated_at = CURRENT_TIMESTAMP
+                   WHERE job_id = ? AND status IN ('queued', 'running', 'cancel_requested')""",
                 (job_id,),
             )
         return cursor.rowcount == 1
 
+    def start_stage(self, job_id: str, stage: str) -> bool:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """UPDATE workflow_jobs SET status = 'running', stage = ?, updated_at = CURRENT_TIMESTAMP
+                   WHERE job_id = ? AND status IN ('queued', 'running') AND cancel_requested = 0""",
+                (stage, job_id),
+            )
+            return cursor.rowcount == 1
+
+    def complete(
+        self, job_id: str, *, stage: str, result: dict[str, Any], error_code: str | None,
+        write_message: Callable[[sqlite3.Connection], None],
+    ) -> bool:
+        """Commit the visible answer and terminal job result together."""
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """UPDATE workflow_jobs SET status = 'completed', stage = ?, result_json = ?,
+                   error_code = ?, updated_at = CURRENT_TIMESTAMP
+                   WHERE job_id = ? AND status = 'running' AND cancel_requested = 0""",
+                (stage, json.dumps(result, ensure_ascii=False), error_code, job_id),
+            )
+            if cursor.rowcount != 1:
+                return False
+            write_message(connection)
+            return True
+
+    def settle_interrupted(self) -> list[tuple[str, str]]:
+        """Release jobs left by a previous desktop process without silently replaying them."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                """UPDATE workflow_jobs SET
+                   status = CASE WHEN cancel_requested OR status = 'cancel_requested' THEN 'cancelled' ELSE 'failed' END,
+                   stage = CASE WHEN cancel_requested OR status = 'cancel_requested' THEN 'cancelled' ELSE 'failed' END,
+                   error_code = CASE WHEN cancel_requested OR status = 'cancel_requested' THEN NULL ELSE 'workflow_interrupted' END,
+                   updated_at = CURRENT_TIMESTAMP
+                   WHERE status IN ('queued', 'running', 'cancel_requested') RETURNING job_id, batch_id, status""",
+            ).fetchall()
+        for batch_id in {row["batch_id"] for row in rows if row["batch_id"]}:
+            self.refresh_batch(batch_id)
+        return [(row["job_id"], row["status"]) for row in rows]
+
     def requeue(self, job_id: str) -> bool:
         with self._connect() as connection:
             cursor = connection.execute(
-                "UPDATE workflow_jobs SET status = 'queued', stage = 'queued', cancel_requested = 0, error_code = NULL, updated_at = CURRENT_TIMESTAMP WHERE job_id = ? AND status IN ('queued', 'running', 'failed')",
+                "UPDATE workflow_jobs SET status = 'queued', stage = 'queued', cancel_requested = 0, error_code = NULL, result_json = NULL, updated_at = CURRENT_TIMESTAMP WHERE job_id = ? AND status IN ('queued', 'running', 'failed') AND cancel_requested = 0",
                 (job_id,),
             )
         return cursor.rowcount == 1

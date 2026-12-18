@@ -22,14 +22,17 @@ from pathlib import Path, PurePosixPath
 from typing import BinaryIO, Iterable
 
 from app.core.config import AppConfig
-from app.core.errors import RepositoryIngestionError
+from app.core.errors import RepositoryIngestionError, RepositoryScopeError
 from app.storage.database import initialize_database
 
 
-PIPELINE_VERSION = "ingest-v2"
+PIPELINE_VERSION = "ingest-v3"
 CHUNK_SIZE = 1024 * 1024
 SAMPLE_SIZE = 8192
 EXCLUDED_DIRS = {".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv"}
+CACHE_DIRS = {".pytest_cache", ".mypy_cache", ".ruff_cache"}
+IMPORT_POLICY = ".repochatignore"
+MAX_IMPORT_POLICY_BYTES = 64 * 1024
 TEXT_SUFFIXES = {
     ".txt", ".md", ".rst", ".py", ".pyi", ".js", ".jsx", ".ts", ".tsx", ".java",
     ".c", ".h", ".cc", ".cpp", ".hpp", ".cs", ".go", ".rs", ".rb", ".php",
@@ -64,6 +67,58 @@ def _safe_relative(raw_name: str) -> str | None:
     if any(any(ord(char) < 32 for char in part) for part in path.parts):
         return None
     return path.as_posix()
+
+
+@dataclass(frozen=True, slots=True)
+class _ImportPolicy:
+    excluded: frozenset[str] = frozenset()
+    included: frozenset[str] = frozenset()
+    include_parents: frozenset[str] = frozenset()
+
+    def exclusion_reason(self, path: str, *, is_directory: bool = False) -> str | None:
+        if path == IMPORT_POLICY:
+            return "repository_import_policy"
+        if not self.excluded and not self.included:
+            return None
+        path_and_parents = {path, *(str(parent) for parent in PurePosixPath(path).parents)}
+        if not self.excluded.isdisjoint(path_and_parents):
+            return "repository_import_policy"
+        if self.included and self.included.isdisjoint(path_and_parents):
+            if not is_directory or path not in self.include_parents:
+                return "outside_repository_scope"
+        return None
+
+
+def _read_import_policy(source: BinaryIO) -> _ImportPolicy:
+    data = source.read(MAX_IMPORT_POLICY_BYTES + 1)
+    if len(data) > MAX_IMPORT_POLICY_BYTES:
+        raise RepositoryIngestionError(f"{IMPORT_POLICY} exceeds 64 KiB")
+    excluded: set[str] = set()
+    included: set[str] = set()
+    try:
+        for line in data.decode("utf-8-sig").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            is_include = line.startswith("include:")
+            path = line.removeprefix("include:").strip() if is_include else line
+            relative = _safe_relative(path.rstrip("/"))
+            if relative is None or relative == "." or any(char in path for char in "*?[]"):
+                raise RepositoryIngestionError(f"{IMPORT_POLICY} requires literal repository-relative paths")
+            (included if is_include else excluded).add(relative)
+    except UnicodeDecodeError as exc:
+        raise RepositoryIngestionError(f"{IMPORT_POLICY} must be UTF-8") from exc
+    parents = frozenset(str(parent) for path in included for parent in PurePosixPath(path).parents)
+    return _ImportPolicy(frozenset(excluded), frozenset(included), parents)
+
+
+def _directory_exclusion(name: str) -> str | None:
+    name = name.casefold()
+    if name in CACHE_DIRS:
+        return "cache_directory"
+    if name in EXCLUDED_DIRS:
+        return "generated_or_vcs_directory"
+    return None
 
 
 def _is_secret_path(relative_path: str) -> bool:
@@ -186,6 +241,7 @@ def _hash_manifest_files(files: list[dict[str, object]]) -> str:
         digest.update(len(path_bytes).to_bytes(8, "big"))
         digest.update(path_bytes)
         digest.update(status_bytes)
+        digest.update(str(item.get("reason", "")).encode("ascii") + b"\0")
         digest.update(int(item["size_bytes"]).to_bytes(8, "big"))
         digest.update(str(item.get("sha256", "")).encode("ascii"))
     return digest.hexdigest()
@@ -302,6 +358,10 @@ def _finish_record(
     if classification == "binary":
         files.append(_entry(relative_path, status="excluded", reason="binary_file", size_bytes=actual_size, sha256=file_hash, classification=classification))
         return accepted_bytes
+    if actual_size == 0:
+        destination.unlink()
+        files.append(_entry(relative_path, status="excluded", reason="empty_file", classification=classification))
+        return accepted_bytes
     files.append(_entry(relative_path, status="accepted", size_bytes=actual_size, sha256=file_hash, classification=classification))
     return accepted_bytes + actual_size
 
@@ -331,6 +391,8 @@ def ingest_directory(source_path: str | Path, config: AppConfig) -> IngestResult
         raise RepositoryIngestionError("Input is not a local directory")
     source_root = input_root.resolve()
     data_root = config.data_dir.resolve()
+    if source_root.is_relative_to(data_root):
+        raise RepositoryIngestionError("Cannot import the application's data directory or its contents")
     model_roots = _managed_model_roots(config)
     stage = _new_stage(config)
     files: list[dict[str, object]] = []
@@ -342,6 +404,11 @@ def ingest_directory(source_path: str | Path, config: AppConfig) -> IngestResult
         raise RepositoryIngestionError("A directory could not be inspected")
 
     try:
+        policy_path = source_root / IMPORT_POLICY
+        policy = _ImportPolicy()
+        if not policy_path.is_symlink() and policy_path.is_file():
+            with _safe_folder_file(policy_path) as handle:
+                policy = _read_import_policy(handle)
         for current, directories, filenames in os.walk(source_root, topdown=True, followlinks=False, onerror=on_walk_error):
             current_path = Path(current)
             kept_dirs = []
@@ -362,8 +429,10 @@ def ingest_directory(source_path: str | Path, config: AppConfig) -> IngestResult
                     # application, not repository content; importing the project folder
                     # itself would otherwise hit the repository size limit.
                     files.append(_entry(relative, status="excluded", reason="application_model_directory"))
-                elif name.casefold() in EXCLUDED_DIRS:
-                    files.append(_entry(relative, status="excluded", reason="generated_or_vcs_directory"))
+                elif reason := policy.exclusion_reason(relative, is_directory=True):
+                    files.append(_entry(relative, status="excluded", reason=reason))
+                elif reason := _directory_exclusion(name):
+                    files.append(_entry(relative, status="excluded", reason=reason))
                 else:
                     kept_dirs.append(name)
             directories[:] = kept_dirs
@@ -391,6 +460,9 @@ def ingest_directory(source_path: str | Path, config: AppConfig) -> IngestResult
                     if not stat.S_ISREG(metadata.st_mode):
                         files.append(_entry(relative, status="excluded", reason="not_regular_file"))
                         continue
+                    if reason := policy.exclusion_reason(relative):
+                        files.append(_entry(relative, status="excluded", reason=reason))
+                        continue
                     with _safe_folder_file(source_file) as handle:
                         accepted_bytes = _finish_record(
                             files, relative, source=handle, stage=stage, config=config,
@@ -401,6 +473,8 @@ def ingest_directory(source_path: str | Path, config: AppConfig) -> IngestResult
                 except OSError:
                     files.append(_entry(relative, status="error", reason="read_error"))
 
+        if policy.included and not accepted_bytes:
+            raise RepositoryScopeError(f"No accepted files matched the include paths in {IMPORT_POLICY}")
         return _persist_snapshot(config, source_kind="directory", stage=stage, files=files, accepted_bytes=accepted_bytes)
     except RepositoryIngestionError:
         shutil.rmtree(stage, ignore_errors=True)
@@ -414,6 +488,23 @@ def _zip_mode_is_regular(info: zipfile.ZipInfo) -> bool:
     mode = info.external_attr >> 16
     kind = stat.S_IFMT(mode)
     return kind in {0, stat.S_IFREG}
+
+
+def _zip_import_policy(archive: zipfile.ZipFile, infos: list[zipfile.ZipInfo]) -> tuple[str, _ImportPolicy]:
+    paths = {info.filename: _safe_relative(info.filename) for info in infos}
+    valid_paths = [path for path in paths.values() if path is not None]
+    roots = {path.partition("/")[0] for path in valid_paths}
+    prefix = ""
+    if len(roots) == 1 and all("/" in path for path in valid_paths):
+        prefix = next(iter(roots)) + "/"
+    policy_name = prefix + IMPORT_POLICY
+    policies = [info for info in infos if paths[info.filename] == policy_name and _zip_mode_is_regular(info)]
+    if not policies:
+        return prefix, _ImportPolicy()
+    if len(policies) != 1 or policies[0].flag_bits & 0x1:
+        raise RepositoryIngestionError(f"ZIP contains an ambiguous or encrypted {IMPORT_POLICY}")
+    with archive.open(policies[0], "r") as policy:
+        return prefix, _read_import_policy(policy)
 
 
 def ingest_zip(archive_path: str | Path, config: AppConfig) -> IngestResult:
@@ -432,6 +523,7 @@ def ingest_zip(archive_path: str | Path, config: AppConfig) -> IngestResult:
             infos = [info for info in archive.infolist() if not info.is_dir()]
             if len(infos) > config.max_repo_files:
                 raise RepositoryIngestionError("Archive file-count limit exceeded")
+            prefix, policy = _zip_import_policy(archive, infos)
             for info in infos:
                 raw_name = info.filename.rstrip("/")
                 relative = _safe_relative(raw_name)
@@ -449,6 +541,14 @@ def ingest_zip(archive_path: str | Path, config: AppConfig) -> IngestResult:
                     continue
                 if not _zip_mode_is_regular(info):
                     files.append(_entry(relative, status="excluded", reason="not_regular_file", size_bytes=info.file_size))
+                    continue
+                parents = PurePosixPath(relative).parts[:-1]
+                if reason := policy.exclusion_reason(relative.removeprefix(prefix)):
+                    files.append(_entry(relative, status="excluded", reason=reason))
+                    continue
+                reason = next((reason for part in parents if (reason := _directory_exclusion(part))), None)
+                if reason:
+                    files.append(_entry(relative, status="excluded", reason=reason))
                     continue
                 if info.flag_bits & 0x1:
                     files.append(_entry(relative, status="error", reason="encrypted_archive_member", size_bytes=info.file_size))
@@ -472,6 +572,8 @@ def ingest_zip(archive_path: str | Path, config: AppConfig) -> IngestResult:
                 except (OSError, RuntimeError, zipfile.BadZipFile, zipfile.LargeZipFile):
                     files.append(_entry(relative, status="error", reason="read_error", size_bytes=info.file_size))
 
+        if policy.included and not accepted_bytes:
+            raise RepositoryScopeError(f"No accepted files matched the include paths in {IMPORT_POLICY}")
         return _persist_snapshot(config, source_kind="zip", stage=stage, files=files, accepted_bytes=accepted_bytes)
     except RepositoryIngestionError:
         shutil.rmtree(stage, ignore_errors=True)

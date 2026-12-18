@@ -25,6 +25,7 @@ from app.parsers.registry import GrammarSpec, grammar_for_path, grammar_inventor
 
 
 EXTRACTION_VERSION = "extract-v2"
+EXTRACTION_ARTIFACTS = ("documents.jsonl", "symbols.jsonl", "relations.jsonl", "repo_map.json", "review.json")
 PLAIN_DOCUMENT_SUFFIXES = {".txt", ".text", ".md", ".markdown", ".rst", ".csv", ".tsv", ".tex"}
 DOCX_MAX_MEMBERS = 4096
 DOCX_MAX_UNCOMPRESSED = 100 * 1024 * 1024
@@ -306,6 +307,30 @@ def _atomic_json(path: Path, document: dict[str, Any]) -> None:
     path.write_text(json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
+def _artifact_digest(path: Path) -> str:
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("Extraction artifact is missing or invalid")
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def read_verified_extraction(path: Path, repository_id: str, snapshot_hash: str) -> dict[str, Any]:
+    coverage_path = path / "coverage.json"
+    if path.is_symlink() or coverage_path.is_symlink() or not coverage_path.is_file():
+        raise ValueError("Extraction manifest is missing or invalid")
+    coverage = json.loads(coverage_path.read_text(encoding="utf-8"))
+    if (not isinstance(coverage, dict) or coverage.get("repository_id") != repository_id
+            or coverage.get("snapshot_hash") != snapshot_hash
+            or coverage.get("extraction_version") != EXTRACTION_VERSION):
+        raise ValueError("Extraction identity does not match the snapshot")
+    hashes = coverage.get("artifact_sha256")
+    if not isinstance(hashes, dict) or any(_artifact_digest(path / name) != hashes.get(name) for name in EXTRACTION_ARTIFACTS):
+        raise ValueError("Extraction artifact checksum mismatch")
+    if not isinstance(coverage.get("summary"), dict):
+        raise ValueError("Extraction summary is invalid")
+    return coverage
+
+
 def extract_snapshot(snapshot_path: str | Path, config: AppConfig) -> ExtractionResult:
     """Extract documents/symbols from one P03 snapshot without executing its content."""
     supplied = Path(snapshot_path).expanduser()
@@ -347,15 +372,9 @@ def extract_snapshot(snapshot_path: str | Path, config: AppConfig) -> Extraction
     destination = output_parent / EXTRACTION_VERSION
     if destination.exists():
         try:
-            expected = ("documents.jsonl", "symbols.jsonl", "relations.jsonl", "repo_map.json", "review.json", "coverage.json")
-            complete = (
-                destination.is_dir() and not destination.is_symlink()
-                and all((destination / name).is_file() and not (destination / name).is_symlink() for name in expected)
-            )
-            old = json.loads((destination / "coverage.json").read_text(encoding="utf-8"))
-            if complete and old.get("snapshot_hash") == snapshot_hash and old.get("extraction_version") == EXTRACTION_VERSION:
-                return ExtractionResult(repository_id, snapshot_hash, destination, old.get("summary", {}), True)
-        except (OSError, ValueError, AttributeError):
+            old = read_verified_extraction(destination, repository_id, snapshot_hash)
+            return ExtractionResult(repository_id, snapshot_hash, destination, old["summary"], True)
+        except (OSError, ValueError):
             pass
 
     output_parent.mkdir(parents=True, exist_ok=True)
@@ -558,6 +577,7 @@ def extract_snapshot(snapshot_path: str | Path, config: AppConfig) -> Extraction
             sink.close()
         _atomic_json(stage / "repo_map.json", {"files": files_map, "relations_file": "relations.jsonl"})
         _atomic_json(stage / "review.json", {"items": review})
+        extraction_manifest["artifact_sha256"] = {name: _artifact_digest(stage / name) for name in EXTRACTION_ARTIFACTS}
         _atomic_json(stage / "coverage.json", extraction_manifest)
         if destination.exists():
             shutil.rmtree(destination)

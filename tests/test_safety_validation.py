@@ -109,6 +109,26 @@ class SafetyValidationTests(unittest.TestCase):
         )
         self.assertTrue(steps.accepted)
 
+    def test_byte_setting_assignments_support_exact_values_with_units(self):
+        pack = replace(
+            self.pack, query="سقف حجم فایل و مخزن چند بایت است؟",
+            evidence=(replace(self.evidence, excerpt="max_file_bytes = 20971520\nmax_repo_bytes = 2147483648"),),
+        )
+        for answer in ("سقف فایل ۲۰٬۹۷۱٬۵۲۰ بایت و مخزن ۲٬۱۴۷٬۴۸۳٬۶۴۸ بایت است.",
+                       "The file limit is 20971520 bytes."):
+            with self.subTest(answer=answer):
+                self.assertTrue(validate_candidate(self.candidate(answer=answer), pack).accepted)
+        for answer in ("سقف فایل 20971521 بایت است.", "The file limit is 20MB."):
+            with self.subTest(answer=answer):
+                result = validate_candidate(self.candidate(answer=answer), pack)
+                self.assertIn("unsupported_numeric_claim", result.errors)
+
+        answer = self.candidate(answer="The file limit is 20 bytes.")
+        for excerpt in ("max_repo_files = 20", "max_file_bytes = 20 * 1024 * 1024"):
+            with self.subTest(excerpt=excerpt):
+                other_pack = replace(pack, evidence=(replace(self.evidence, excerpt=excerpt),))
+                self.assertIn("unsupported_numeric_claim", validate_candidate(answer, other_pack).errors)
+
     def test_exact_command_must_appear_in_the_cited_excerpt(self):
         command_evidence = replace(self.evidence, excerpt="Run `mypy --strict` for strict type checking.")
         command_pack = EvidencePack(
@@ -117,6 +137,14 @@ class SafetyValidationTests(unittest.TestCase):
         )
         wrong = validate_candidate(self.candidate(answer="mypy src"), command_pack)
         self.assertIn("unsupported_command_claim", wrong.errors)
+        code = replace(command_evidence, excerpt="def main():\n    return app.exec()")
+        wrong = validate_candidate(self.candidate(answer="return app.exec()"), replace(command_pack, evidence=(code,)))
+        self.assertIn("unsupported_command_claim", wrong.errors)
+        wrong = validate_candidate(
+            self.candidate(answer="داشبورد با دستور `return app.exec()` اجرا می‌شود."),
+            replace(command_pack, query="داشبورد با چه دستوری اجرا می‌شود؟", evidence=(code,)),
+        )
+        self.assertIn("unsupported_command_claim", wrong.errors)
         correct = validate_candidate(self.candidate(answer="mypy --strict"), command_pack)
         self.assertTrue(correct.accepted)
         rebound = validate_or_repair(
@@ -124,6 +152,15 @@ class SafetyValidationTests(unittest.TestCase):
         )
         self.assertEqual(rebound.response.status, "answered")
         self.assertEqual(rebound.response.citations[0].chunk_id, command_evidence.chunk_id)
+
+    def test_candidate_and_repair_cannot_bind_evidence_omitted_from_their_prompts(self):
+        command = replace(self.evidence, chunk_id="command", excerpt="Run `python -m app.ui.repoc_dashboard`.")
+        pack = replace(self.pack, query="What command launches the dashboard?", evidence=(self.evidence, command))
+        candidate = replace(self.candidate(answer="python -m app.ui.repoc_dashboard"), visible_evidence_ids=("chunk-1",))
+        rejected = validate_or_repair(candidate, pack, repair=lambda *_: candidate)
+        self.assertEqual(rejected.response.status, "abstained")
+        accepted = validate_or_repair(candidate, pack, repair=lambda *_: replace(candidate, visible_evidence_ids=("command",)))
+        self.assertEqual([item.chunk_id for item in accepted.response.citations], ["command"])
 
     def test_question_literals_are_allowed_and_answered_symbols_bind_to_their_exact_span(self):
         tick = chr(96)

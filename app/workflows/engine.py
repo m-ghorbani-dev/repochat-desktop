@@ -4,17 +4,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import threading
 import time
 import uuid
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal, TypedDict
 
-from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 
 from app.memory import ContextBundle, ConversationMemory
@@ -22,9 +22,13 @@ from app.models.chat import AnswerCandidate, ChatModelSlots, GenerationRequest
 from app.retrieval.service import EvidencePack, RetrievalService
 from app.safety import ValidatedAnswer, generate_validated, validate_candidate
 from app.safety.service import SafetyOutcome
+from app.safety.validation import localized_abstention
 from app.storage.database import initialize_database
 from app.workflows.store import WorkflowBatch, WorkflowJob, WorkflowJobStore
 from app.workflows.events import WorkflowEvent
+
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,7 +119,7 @@ class ResourceManager:
 class WorkflowEngine:
     """Run local RepoChat requests through LangGraph with durable job status."""
 
-    PROMPT_VERSION = "repochat-prompt-v24"
+    PROMPT_VERSION = "repochat-prompt-v31"
     SCHEMA_VERSION = "validated-answer-v3"
 
     def __init__(
@@ -125,6 +129,7 @@ class WorkflowEngine:
         model_slots: ChatModelSlots,
         retrieval_factory: Callable[[str], RetrievalService],
         *,
+        retrieve: Callable[[str, str], EvidencePack] | None = None,
         token_counter: Callable[[list[dict[str, str]]], int] | None = None,
         prefetch_provider: Callable[[WorkflowRequest], tuple[str, str, EvidencePack] | None] | None = None,
         event_sink: Callable[[WorkflowEvent], None] | None = None,
@@ -136,6 +141,7 @@ class WorkflowEngine:
         self.memory = memory
         self.model_slots = model_slots
         self.retrieval_factory = retrieval_factory
+        self._retrieve = retrieve
         self.token_counter = token_counter or self._estimate_tokens
         self.prefetch_provider = prefetch_provider
         self.event_sink = event_sink
@@ -149,6 +155,7 @@ class WorkflowEngine:
         self._event_sink_lock = threading.Lock()
         self._fallback_event_sequences: dict[str, int] = {}
         self._queue_slots = threading.BoundedSemaphore(max_queued_jobs)
+        self._closed = False
         self._executor = ThreadPoolExecutor(max_workers=max(1, min(max_queued_jobs, 4)), thread_name_prefix="repochat-workflow")
         self._graph = self._build_graph()
 
@@ -165,13 +172,15 @@ class WorkflowEngine:
             raise RuntimeError("workflow_queue_full")
         job_id = str(uuid.uuid4())
         try:
-            self.jobs.create(job_id, request.session_id, request.to_persisted_dict(), batch_id=batch_id)
             with self._lock:
+                if self._closed:
+                    raise RuntimeError("workflow_engine_closed")
+                self.jobs.create(job_id, request.session_id, request.to_persisted_dict(), batch_id=batch_id)
                 self._requests[job_id] = request
                 self._cancel_events[job_id] = threading.Event()
                 self._emit_event(job_id, "job_queued", "validate", "queued")
                 self._futures[job_id] = self._executor.submit(self._run, job_id)
-                self._futures[job_id].add_done_callback(lambda _future: self._queue_slots.release())
+                self._futures[job_id].add_done_callback(lambda future: self._forget_run(job_id, future))
         except Exception:
             self._queue_slots.release()
             raise
@@ -255,6 +264,9 @@ class WorkflowEngine:
             except CancelledError:
                 job = self.jobs.get(job_id)
                 return WorkflowResult(job_id, job.status if job else "cancelled", None, job.error_code if job else None)
+            finally:
+                if future.done():
+                    self._forget_run(job_id, future)
         job = self.jobs.get(job_id)
         if job is None:
             raise KeyError("workflow job not found")
@@ -284,13 +296,17 @@ class WorkflowEngine:
         if job is None or job.status not in {"queued", "running", "failed"}:
             return False
         request = WorkflowRequest(**job.request)
-        if not self._queue_slots.acquire(blocking=False):
-            return False
-        try:
-            with self._lock:
-                if job_id in self._futures and not self._futures[job_id].done():
-                    self._queue_slots.release()
+        with self._lock:
+            if self._closed:
+                return False
+            previous = self._futures.get(job_id)
+            if previous is not None:
+                if not previous.done():
                     return False
+                self._forget_run(job_id, previous)
+            if not self._queue_slots.acquire(blocking=False):
+                return False
+            try:
                 if not self.jobs.requeue(job_id):
                     self._queue_slots.release()
                     return False
@@ -299,29 +315,51 @@ class WorkflowEngine:
                 self._emit_event(job_id, "job_resumed", "validate", "queued")
                 future = self._executor.submit(self._run, job_id)
                 self._futures[job_id] = future
-                future.add_done_callback(lambda _future: self._queue_slots.release())
-            return True
-        except Exception:
-            self._queue_slots.release()
-            raise
+                future.add_done_callback(lambda done: self._forget_run(job_id, done))
+                return True
+            except Exception:
+                self._queue_slots.release()
+                raise
 
     def recover_interrupted(self) -> list[str]:
         """Return durable jobs eligible for explicit replay after process restart."""
         return [job.job_id for job in self.jobs.interrupted()]
 
+    def settle_interrupted(self) -> None:
+        """Finalize interrupted jobs when the desktop has exclusive use of its data."""
+        for job_id, status in self.jobs.settle_interrupted():
+            self._emit_event(
+                job_id, f"job_{status}", "recovery", status,
+                error_code="workflow_interrupted" if status == "failed" else None,
+                cancellation_status="cancelled" if status == "cancelled" else None,
+            )
+            with self._event_lock:
+                self._fallback_event_sequences.pop(job_id, None)
+
+    def _forget_run(self, job_id: str, future: Future[WorkflowResult]) -> None:
+        with self._lock:
+            if self._futures.get(job_id) is not future:
+                return
+            self._futures.pop(job_id)
+            self._requests.pop(job_id, None)
+            self._cancel_events.pop(job_id, None)
+            self._run_context.pop(job_id, None)
+            with self._event_lock:
+                self._fallback_event_sequences.pop(job_id, None)
+            self._queue_slots.release()
+
     def close(self, *, wait: bool = True) -> None:
         with self._lock:
+            self._closed = True
             for event in self._cancel_events.values():
                 event.set()
         self._executor.shutdown(wait=wait, cancel_futures=not wait)
 
     def _run(self, job_id: str) -> WorkflowResult:
-        request = self._requests[job_id]
-        self.jobs.transition(job_id, status="running", stage="starting")
-        self._emit_event(job_id, "job_started", "validate", "running")
-        config = {"configurable": {"thread_id": job_id}}
         try:
-            final_state = self._graph.invoke({"job_id": job_id, "stage": "starting", "branch": "continue"}, config=config)
+            if self.jobs.start_stage(job_id, "starting"):
+                self._emit_event(job_id, "job_started", "validate", "running")
+                self._graph.invoke({"job_id": job_id, "stage": "starting", "branch": "continue"})
             job = self.jobs.get(job_id)
             response = self._decode_response(job.result) if job and job.result else None
             result = WorkflowResult(job_id, job.status if job else "failed", response, job.error_code if job else "job_missing")
@@ -336,6 +374,9 @@ class WorkflowEngine:
             )
             return result
         except Exception:
+            job = self.jobs.get(job_id)
+            if job and job.status == "completed" and job.result:
+                return WorkflowResult(job_id, job.status, self._decode_response(job.result), job.error_code)
             self.jobs.transition(job_id, status="failed", stage="failed", error_code="workflow_failed")
             job = self.jobs.get(job_id)
             self._emit_event(job_id, "job_failed", "workflow", "failed", error_code="workflow_failed")
@@ -366,7 +407,7 @@ class WorkflowEngine:
         graph.add_conditional_edges("route", self._next, {"continue": "generate_validate", "end": END})
         graph.add_conditional_edges("generate_validate", self._next, {"continue": "persist", "end": END})
         graph.add_edge("persist", END)
-        return graph.compile(checkpointer=InMemorySaver())
+        return graph.compile()
 
     def _tracked_node(self, name: str, node: Callable[[WorkflowState], dict[str, str]]):
         def run(state: WorkflowState) -> dict[str, str]:
@@ -403,7 +444,10 @@ class WorkflowEngine:
         self, job_id: str, event_type: str, stage: str, status: str, **metadata: Any,
     ) -> None:
         """Persist and publish only operational metadata and validated answers."""
-        job = self.jobs.get(job_id)
+        try:
+            job = self.jobs.get(job_id)
+        except Exception:
+            job = None
         request = self._requests.get(job_id)
         payload: dict[str, Any] = {
             "job_id": job_id,
@@ -412,7 +456,7 @@ class WorkflowEngine:
             "stage": stage,
             "status": status,
             "session_id": job.session_id if job else None,
-            "repository": request.repo_hash if request else None,
+            "repository": request.repo_hash if request else job.request.get("repo_hash") if job else None,
             **metadata,
         }
         try:
@@ -440,10 +484,9 @@ class WorkflowEngine:
 
     def _begin(self, state: WorkflowState, stage: str) -> dict[str, str]:
         job_id = state["job_id"]
-        if self._event(state).is_set() or (job := self.jobs.get(job_id)) is None or job.cancel_requested:
+        if self._event(state).is_set() or not self.jobs.start_stage(job_id, stage):
             self.jobs.transition(job_id, status="cancelled", stage="cancelled")
             return {"stage": "cancelled", "branch": "end"}
-        self.jobs.transition(job_id, status="running", stage=stage)
         return {"stage": stage, "branch": "continue"}
 
     def _next(self, state: WorkflowState) -> str:
@@ -467,7 +510,7 @@ class WorkflowEngine:
         try:
             context = self.memory.assemble_context(
                 request.session_id, request.question, history_token_budget=800,
-                count_tokens=self.token_counter,
+                count_tokens=self.token_counter, exclude_workflow_job_id=state["job_id"],
             )
             with self._lock:
                 self._run_context[state["job_id"]] = {"context": context}
@@ -515,7 +558,10 @@ class WorkflowEngine:
             pack = prefetched
         if pack is None:
             try:
-                pack = self.retrieval_factory(request.repo_hash).retrieve(request.question, repo_hash=request.repo_hash)
+                if self._retrieve is not None:
+                    pack = self._retrieve(request.question, request.repo_hash)
+                else:
+                    pack = self.retrieval_factory(request.repo_hash).retrieve(request.question, repo_hash=request.repo_hash)
             except Exception:
                 self.jobs.transition(state["job_id"], status="failed", stage="failed", error_code="retrieval_failed")
                 return {"branch": "end", "stage": "failed"}
@@ -537,7 +583,11 @@ class WorkflowEngine:
         model_mode = self._model_mode(request)
         model_config = self.model_slots.to_dict()[model_mode]
         cache_key, model_id = self._answer_cache_key(request, runtime["context"], pack, model_config)
-        cached = self.jobs.cache_get(cache_key)
+        try:
+            cached = self.jobs.cache_get(cache_key)
+        except Exception:
+            logger.warning("Could not read the validated answer cache", exc_info=True)
+            cached = None
         if (
             cached and cached.get("repo_hash") == request.repo_hash
             and cached.get("model_id") == model_id
@@ -559,11 +609,10 @@ class WorkflowEngine:
                     state["job_id"], "cache_checked", "answer_cache", "success",
                     cache_status="hit", model_slot=model_mode, model_id=model_id,
                 )
-                self._emit_answer_ready(state["job_id"], "answer_cache", validated.response)
                 return {"branch": "hit", "stage": "cache_hit"}
         if pack.insufficient_evidence or not pack.evidence:
             runtime["response"] = ValidatedAnswer(
-                answer="شواهد کافی برای پاسخ پیدا نشد.", status="abstained", citations=(), uncertainty=None,
+                answer=localized_abstention(request.question), status="abstained", citations=(), uncertainty=None,
             )
             runtime["cache_key"], runtime["model_id"] = cache_key, model_id
             runtime["prompt_mode"] = model_mode
@@ -571,7 +620,6 @@ class WorkflowEngine:
                 state["job_id"], "cache_checked", "answer_cache", "success",
                 cache_status="miss", model_slot=model_mode, model_id=model_id,
             )
-            self._emit_answer_ready(state["job_id"], "answer_cache", runtime["response"])
             return {"branch": "hit", "stage": "insufficient_evidence"}
         self._emit_event(
             state["job_id"], "cache_checked", "answer_cache", "success",
@@ -622,6 +670,7 @@ class WorkflowEngine:
 
         def generate(current_request):
             with self.resources.answer_generation(cancel_event):
+                started = time.perf_counter()
                 for event in self.model_slots.stream(current_request, cancel_event=cancel_event):
                     if event.type == "retrying":
                         self._emit_event(
@@ -642,23 +691,38 @@ class WorkflowEngine:
                             model_slot=runtime["prompt_mode"], model_id=runtime["model_id"],
                             cancellation_status="cancelled",
                         )
+                    if event.type in {"complete", "failed", "cancelled"}:
+                        self._emit_event(
+                            job_id, "model_attempt_finished", "generate_validate",
+                            {"complete": "success", "failed": "failed", "cancelled": "cancelled"}[event.type],
+                            duration_ms=(time.perf_counter() - started) * 1000,
+                            model_slot=runtime["prompt_mode"], model_id=runtime["model_id"],
+                            repair_count=runtime.get("repair_count", 0), error_code=event.error_code,
+                        )
                     yield event
 
+        repair_error = None
+
         def repair(_candidate, errors, same_pack):
+            nonlocal repair_error
             runtime["repair_count"] = runtime.get("repair_count", 0) + 1
             self._emit_event(
                 job_id, "repair_started", "generate_validate", "running",
                 model_slot=runtime["prompt_mode"], model_id=runtime["model_id"],
                 repair_count=runtime["repair_count"],
             )
-            repair_request = replace(gen_request, repair_errors=tuple(errors))
+            repair_request = replace(gen_request, evidence_pack=same_pack, repair_errors=tuple(errors))
             repaired = None
-            for event in generate(repair_request):
-                if event.type == "complete" and event.candidate is not None:
-                    repaired = event.candidate
-                    break
-                if event.type in {"failed", "cancelled"}:
-                    break
+            with closing(generate(repair_request)) as events:
+                for event in events:
+                    if event.type == "complete" and event.candidate is not None:
+                        repaired = event.candidate
+                        break
+                    if event.type == "failed":
+                        repair_error = event.error_code or "generation_failed"
+                        break
+                    if event.type == "cancelled":
+                        break
             if repaired is None:
                 raise RuntimeError("repair generation did not produce a candidate")
             return repaired
@@ -667,9 +731,12 @@ class WorkflowEngine:
         if cancel_event.is_set():
             self.jobs.transition(job_id, status="cancelled", stage="cancelled")
             return {"branch": "end", "stage": "cancelled"}
+        generation_error = outcome.reason_code if outcome.attempts == 0 else repair_error
+        if generation_error is not None:
+            self.jobs.transition(job_id, status="failed", stage="failed", error_code=generation_error)
+            return {"branch": "end", "stage": "failed"}
         runtime["outcome"] = outcome
         runtime["response"] = outcome.response
-        self._emit_answer_ready(job_id, "generate_validate", outcome.response, error_code=outcome.reason_code)
         return progress
 
     def _emit_answer_ready(
@@ -703,18 +770,40 @@ class WorkflowEngine:
         request = self._request(state)
         runtime = self._run_context[job_id]
         response: ValidatedAnswer = runtime["response"]
-        if self._event(state).is_set():
-            self.jobs.transition(job_id, status="cancelled", stage="cancelled")
-            return {"branch": "end", "stage": "cancelled"}
         ids = [item.chunk_id for item in response.citations]
-        try:
+
+        def write_message(connection):
+            assistant_id = self._message_id(job_id, "assistant")
+            # Older releases could save an assistant message and fail before the job result.
+            connection.execute(
+                "DELETE FROM chat_messages WHERE id = ? AND session_id = ? AND role = 'assistant' AND workflow_job_id = ?",
+                (assistant_id, request.session_id, job_id),
+            )
             self.memory.add_message(
                 request.session_id, "assistant", response.answer, repo_hash=request.repo_hash,
                 citations=ids, status=response.status,
-                message_id=self._message_id(job_id, "assistant"),
-                workflow_job_id=job_id,
+                message_id=assistant_id,
+                workflow_job_id=job_id, connection=connection,
             )
-            if response.status == "answered" and not runtime.get("cache_hit"):
+
+        outcome: SafetyOutcome | None = runtime.get("outcome")
+        reason = outcome.reason_code if outcome else None
+        try:
+            completed = not self._event(state).is_set() and self.jobs.complete(
+                job_id, stage=response.status, result=self._encode_response(response),
+                error_code=reason, write_message=write_message,
+            )
+        except Exception:
+            self.jobs.transition(job_id, status="failed", stage="failed", error_code="result_persistence_failed")
+            return {"branch": "end", "stage": "failed"}
+        if not completed:
+            self.jobs.transition(job_id, status="cancelled", stage="cancelled")
+            return {"branch": "end", "stage": "cancelled"}
+
+        stage = "generate_validate" if outcome else "answer_cache"
+        self._emit_answer_ready(job_id, stage, response, error_code=reason)
+        if response.status == "answered" and not runtime.get("cache_hit"):
+            try:
                 self.jobs.cache_put(
                     cache_key=runtime["cache_key"], repo_hash=request.repo_hash,
                     model_id=runtime["model_id"], prompt_version=self.PROMPT_VERSION,
@@ -722,15 +811,8 @@ class WorkflowEngine:
                     response={"repo_hash": request.repo_hash, "answer": response.answer,
                               "citation_ids": ids, "uncertainty": response.uncertainty},
                 )
-            result = self._encode_response(response)
-            outcome: SafetyOutcome | None = runtime.get("outcome")
-            self.jobs.transition(
-                job_id, status="completed", stage=response.status, result=result,
-                error_code=outcome.reason_code if outcome else None,
-            )
-        except Exception:
-            self.jobs.transition(job_id, status="failed", stage="failed", error_code="result_persistence_failed")
-            return {"branch": "end", "stage": "failed"}
+            except Exception:
+                logger.warning("Could not cache the completed workflow answer", exc_info=True)
         return {"branch": "end", "stage": "completed"}
 
     def _answer_cache_key(self, request, context, pack, model_config):

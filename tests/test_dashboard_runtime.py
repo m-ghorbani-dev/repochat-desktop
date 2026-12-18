@@ -1,6 +1,8 @@
 import tempfile
 import unittest
 import json
+import sqlite3
+import zipfile
 from dataclasses import replace
 from pathlib import Path
 import os
@@ -12,10 +14,18 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtWidgets import QApplication
 
 from app.core.config import AppConfig
+from app.core.errors import IndexingError, RetrievalError, StorageError
 from app.indexing.builder import _make_local_embedder
 from app.storage.database import check_database
 from app.ui.repoc_dashboard.runtime import RepoChatRuntime, _snapshot_layout
 from app.ui.repoc_dashboard.window import RepoChatWindow
+
+
+def fake_embedder():
+    return SimpleNamespace(
+        dimension=4, model_name="fake-e5", embed_documents=lambda documents: [[1, 0, 0, 0] for _ in documents],
+        embed_query=lambda _: [1, 0, 0, 0],
+    )
 
 
 class DashboardRuntimeTests(unittest.TestCase):
@@ -148,6 +158,142 @@ class DashboardRuntimeTests(unittest.TestCase):
                 self.assertIsNone(cleared.config.simple_model_id)
             finally:
                 cleared.close()
+
+    def test_restart_releases_interrupted_jobs_and_respects_cancel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = replace(AppConfig(), data_dir=Path(tmp) / "data")
+            runtime = RepoChatRuntime(config)
+            session = runtime.create_session(repo_hash="snapshot-a")
+            for status in ("queued", "running", "cancel_requested"):
+                runtime.engine.jobs.create(status, session.session_id, {
+                    "session_id": session.session_id, "repo_hash": "snapshot-a", "question": "test",
+                })
+                runtime.engine.jobs.transition(status, status=status)
+            with self.assertRaises(StorageError):
+                RepoChatRuntime(config)
+            self.assertTrue(runtime.has_active_jobs())
+            runtime.close()
+
+            reopened = RepoChatRuntime(config)
+            try:
+                self.assertFalse(reopened.has_active_jobs())
+                self.assertEqual(reopened.engine.status("queued").error_code, "workflow_interrupted")
+                self.assertEqual(reopened.engine.status("running").status, "failed")
+                self.assertEqual(reopened.engine.status("cancel_requested").status, "cancelled")
+                with self.assertRaises(ValueError):
+                    reopened.submit_question(session.session_id, "snapshot-b", "What changed?")
+                self.assertEqual(reopened.memory.list_sessions()[0].repo_hash, "snapshot-a")
+            finally:
+                reopened.close()
+
+    def test_corrupt_index_stops_appearing_ready_and_reimport_repairs_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source"
+            source.mkdir()
+            (source / "README.md").write_text("Search returns the matching chunks.", encoding="utf-8")
+            config = replace(AppConfig(), data_dir=root / "data")
+            runtime = RepoChatRuntime(config, embedder_factory=lambda _: fake_embedder())
+            try:
+                imported = runtime.import_repository(source)
+                (imported.extraction.output_path / "documents.jsonl").write_bytes(b"")
+                (imported.index.index_path / "vectors.f32").write_bytes(b"")
+                self.assertIsNone(runtime.list_repositories()[0]["artifact_path"])
+                self.assertIsNone(runtime.indexes.active)
+                repaired = runtime.import_repository(source)
+                self.assertFalse(repaired.extraction.reused)
+                self.assertFalse(repaired.index.reused)
+                self.assertEqual(repaired.index.chunk_count, 1)
+            finally:
+                runtime.close()
+
+    def test_empty_import_keeps_active_repository_and_flat_zip_updates_source_kind(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source"
+            source.mkdir()
+            (source / "README.md").write_text("Search returns the matching chunks.", encoding="utf-8")
+            archive = root / "flat.zip"
+            with zipfile.ZipFile(archive, "w") as handle:
+                handle.write(source / "README.md", "README.md")
+            empty = root / "empty"
+            empty.mkdir()
+            runtime = RepoChatRuntime(replace(AppConfig(), data_dir=root / "data"), embedder_factory=lambda _: fake_embedder())
+            try:
+                folder = runtime.import_repository(source)
+                archived = runtime.import_repository(archive)
+                self.assertEqual(folder.ingest.snapshot_hash, archived.ingest.snapshot_hash)
+                self.assertTrue(archived.index.reused)
+                self.assertEqual(runtime.list_repositories()[0]["source_kind"], "zip")
+                active = runtime.indexes.active
+                self.assertEqual(runtime.import_repository(empty).index.chunk_count, 0)
+                self.assertIs(runtime.indexes.active, active)
+                rows = {item["name"]: item for item in runtime.list_repositories()}
+                self.assertIsNone(rows["empty"]["artifact_path"])
+            finally:
+                runtime.close()
+
+    def test_local_checkpoint_is_shared_and_same_dimension_changes_are_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source"
+            source.mkdir()
+            (source / "README.md").write_text("Search returns the matching chunks.", encoding="utf-8")
+            model = root / "model"
+            model.mkdir()
+            weights = model / "weights"
+            weights.write_bytes(b"before")
+            config = replace(AppConfig(), data_dir=root / "data", embedding_model_path=model)
+            with patch("app.ui.repoc_dashboard.runtime._make_local_embedder", side_effect=lambda *_, **__: fake_embedder()) as load:
+                runtime = RepoChatRuntime(config)
+                try:
+                    old = runtime.import_repository(source)
+                    self.assertTrue(runtime.import_repository(source).index.reused)
+                    service = runtime._retrieval_for_snapshot(old.ingest.snapshot_hash)
+                    self.assertTrue(service.retrieve("How does search work?", repo_hash=old.ingest.snapshot_hash).evidence)
+                    self.assertEqual(load.call_count, 1)
+                finally:
+                    runtime.close()
+
+                weights.write_bytes(b"after!")
+                runtime = RepoChatRuntime(config)
+                try:
+                    service = runtime._retrieval_for_snapshot(old.ingest.snapshot_hash)
+                    with self.assertRaises(RetrievalError):
+                        service.retrieve("How does search work?", repo_hash=old.ingest.snapshot_hash)
+                    self.assertEqual(load.call_count, 1)
+                    rebuilt = runtime.import_repository(source)
+                    self.assertNotEqual(rebuilt.index.index_hash, old.index.index_hash)
+                finally:
+                    runtime.close()
+
+    def test_failed_budget_change_keeps_previous_index_and_corrupt_settings_can_be_saved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source"
+            source.mkdir()
+            (source / "README.md").write_text("Search returns the matching chunks.", encoding="utf-8")
+            config = replace(AppConfig(), data_dir=root / "data", memory_budget_bytes=512 * 1024**2)
+            runtime = RepoChatRuntime(config, embedder_factory=lambda _: fake_embedder())
+            try:
+                runtime.import_repository(source)
+                active = runtime.indexes.active
+                active.manifest["active_memory_estimate_bytes"] = 400 * 1024**2
+                (active.path / "manifest.json").write_text(json.dumps(active.manifest), encoding="utf-8")
+                settings = {"simple_model_path": None, "analytical_model_path": None, "memory_budget_bytes": 256 * 1024**2}
+                with patch.object(runtime.indexes, "_open", side_effect=IndexingError("simulated index failure")):
+                    with self.assertRaises(IndexingError):
+                        runtime.update_local_settings(**settings)
+                self.assertIs(runtime.indexes.active, active)
+                self.assertEqual(runtime.config.memory_budget_bytes, 512 * 1024**2)
+                self.assertNotIn("memory_budget_bytes", runtime.settings.load())
+                with sqlite3.connect(config.database_path) as connection:
+                    connection.execute("UPDATE app_settings SET settings_json = ? WHERE singleton = 1", ("{broken",))
+                runtime.update_local_settings(**settings)
+                self.assertEqual(runtime.settings.load()["memory_budget_bytes"], 256 * 1024**2)
+                self.assertEqual(runtime.indexes.active.mode, "mmap")
+            finally:
+                runtime.close()
 
     def test_history_citations_are_resolved_from_the_exact_linked_job(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -1,0 +1,17 @@
+# Only application code, configuration and user-facing documentation.
+include: app/
+include: config/
+include: config.example.toml
+include: README.md
+include: docs/GITHUB_GUIDE_FA.md
+include: requirements.txt
+include: requirements-grammars.txt
+
+# Bare paths are exclusions and override includes.
+data/
+models/
+huggingface_cache/
+data_qlora/
+config.toml
+config.local.toml
+persian-rag-main/
